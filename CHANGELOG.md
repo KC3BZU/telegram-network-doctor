@@ -27,6 +27,10 @@ and Docker Hub.
   follow redirects. Python's default would re-send the session header to the new address,
   even another host or plain `http://`. A redirect is now an error naming both addresses; set
   `PIHOLE_URL` to the final address. Website and service checks are unchanged.
+- The daily budget is checked before every model request, not once per message: each request
+  first reserves its worst-case cost and settles to the real cost afterwards, so a long
+  question or several chats at once can overshoot the cap by one request at most. At most
+  `MAX_CONCURRENT_TURNS` (default 4) questions run at once; past that the bot says it's busy. (#8)
 
 ### Changed
 

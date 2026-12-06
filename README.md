@@ -312,8 +312,9 @@ mounted at `/run/secrets/<name in lower case>`.
 | `MODEL` | `claude-sonnet-5-5` | `claude-opus-5-5` for the hardest puzzles, `claude-haiku-5-5` for the cheapest. |
 | `EFFORT` | `medium` | `low`, `medium` or `high`. |
 | `FALLBACKS` | `default` | Server-side model fallback when the model is overloaded. Empty = off. |
-| `DAILY_BUDGET_USD` | `1.00` | Estimated daily spend cap. |
+| `DAILY_BUDGET_USD` | `1.00` | Estimated daily spend cap, checked before every model request. |
 | `MAX_TOOL_ROUNDS` | `12` | Tool rounds per question before it must answer. |
+| `MAX_CONCURRENT_TURNS` | `4` | Questions answered at once; more wait up to 10 s, then get "busy". |
 | `IDLE_RESET_MINUTES` | `30` | A chat forgets the conversation after this long. |
 | `CONTEXT_RESET_TOKENS` | `80000` | ...or once it grows past this. |
 | `NETWORK_NOTES` | | Plain-text notes about your network for the model. |
