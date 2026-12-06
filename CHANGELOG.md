@@ -4,7 +4,7 @@ All notable changes to Network Doctor (telegram-network-doctor). Versions follow
 [semantic versioning](https://semver.org); each release is a `vX.Y.Z` tag with images on GHCR
 and Docker Hub.
 
-## 0.1.0 (unreleased)
+## 0.1.0 (2026-12-06)
 
 First public release.
 
