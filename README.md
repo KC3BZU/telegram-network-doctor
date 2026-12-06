@@ -259,8 +259,8 @@ proxy outright. Full example:
 
 ### Container status
 
-The bot never gets the Docker socket. Instead, an optional helper container (`docker:cli`, no
-network, read-only socket) writes `docker ps` plus a few `docker inspect` fields (state, health,
+The bot never gets the Docker socket. Instead, an optional helper container
+(`docker:29.10.1-cli`, pinned by digest; no network, read-only socket) writes `docker ps` plus a few `docker inspect` fields (state, health,
 restarts, exit code, OOM kill; no environment variables, mounts or logs) to a shared volume
 every 30 s, and the bot reads that. The helper is in the repo's
 [`docker-compose.yaml`](https://github.com/KC3BZU/telegram-network-doctor/blob/main/docker-compose.yaml),
@@ -347,8 +347,15 @@ container opens no ports (it long-polls Telegram).
 ```sh
 git clone https://github.com/KC3BZU/telegram-network-doctor && cd telegram-network-doctor
 docker build -t network-doctor:local .
-pip install -r requirements.txt pytest && python -m pytest tests   # offline tests
+pip install --require-hashes --no-deps -r requirements.lock && pip install pytest
+python -m pytest tests   # offline tests
 ```
+
+Runtime dependencies are listed in `requirements.txt` and locked, with hashes, in
+`requirements.lock`, which the image installs from. After changing `requirements.txt`, regenerate
+the lock with [uv](https://docs.astral.sh/uv/):
+`uv pip compile requirements.txt --universal --python-version 3.14 --generate-hashes -o requirements.lock`.
+GitHub Actions and the Python base image are pinned by digest; Dependabot proposes weekly updates.
 
 Issues and pull requests are welcome.
 

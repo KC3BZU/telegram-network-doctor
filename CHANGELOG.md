@@ -24,6 +24,13 @@ and Docker Hub.
   even another host or plain `http://`. A redirect is now an error naming both addresses; set
   `PIHOLE_URL` to the final address. Website and service checks are unchanged.
 
+### Changed
+
+- Build inputs are pinned: workflow actions by commit SHA, the Python base image by digest,
+  and runtime dependencies (direct and transitive) with hashes in `requirements.lock`.
+  Dependabot proposes weekly updates. (#1)
+- Optional status helper in `docker-compose.yaml` pinned to `docker:29.10.1-cli` by digest.
+
 ## 0.1.0 (2026-12-06)
 
 First public release.
