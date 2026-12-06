@@ -1,9 +1,11 @@
 """Offline tests: no Telegram or Anthropic calls; Pi-hole is a local fake HTTP server."""
+import datetime
 import importlib
 import json
 import os
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
@@ -262,3 +264,100 @@ def test_active_tools(env):
     assert 'propose_allowlist_change' not in [t['name'] for t in ro]
     assert 'cache_control' in ro[-1] and 'cache_control' not in bot.TOOL_DEFS[-1]
     assert all('PLACEHOLDER' not in t['description'] for t in ro)
+
+
+# ---------------------------------------------------------------- daily budget
+
+class FakeModel:
+    """Stands in for the Anthropic client: every request asks for one more tool call (or answers,
+    with answer=True) and costs 1k input + 10k output tokens ($0.102 on the Sonnet prices)."""
+    def __init__(self, answer=False, delay=0.0):
+        from types import SimpleNamespace as NS
+        self.NS, self.answer, self.delay, self.calls = NS, answer, delay, 0
+        self.lock = threading.Lock()
+        self.beta = NS(messages=NS(create=self.create))
+
+    def create(self, **kw):
+        with self.lock:
+            self.calls += 1
+        time.sleep(self.delay)
+        usage = self.NS(input_tokens=1000, output_tokens=10000, cache_creation_input_tokens=0,
+                        cache_read_input_tokens=0)
+        block = (self.NS(type='text', text='done') if self.answer else
+                 self.NS(type='tool_use', id=f't{self.calls}', name='pihole_status', input={}))
+        return self.NS(stop_reason='end_turn' if self.answer else 'tool_use', usage=usage, content=[block])
+
+
+@pytest.fixture
+def budget_bot(env, monkeypatch):
+    monkeypatch.setenv('DAILY_BUDGET_USD', '1.00')
+    monkeypatch.setenv('MODEL', 'claude-sonnet-5-5')
+    bot = load_bot()
+    monkeypatch.setitem(bot.READ_TOOLS, 'pihole_status', lambda a: {'blocking': 'enabled'})
+    day = [datetime.date(2026, 12, 6)]
+
+    def make(model):
+        b = object.__new__(bot.Bot)
+        b.claude, b.system, b.tools = model, 'sys', []
+        b.ledger = bot.Ledger(clock=lambda: day[0])
+        return b
+    return bot, make, day
+
+
+def test_budget_stops_a_multi_round_turn(budget_bot):
+    bot, make, _ = budget_bot
+    model = FakeModel()
+    b = make(model)
+    reply = b.ask_claude(bot.Conversation(), 'Sam', 'loop forever')
+    assert reply == bot.BUDGET_USED_UP
+    assert model.calls == 10  # $0.102 each: admitted while under $1, refused at $1.02
+    assert b.ledger.reserved == 0 and b.ledger.remaining() < 0
+
+
+def test_concurrent_chats_overshoot_by_one_request_at_most(budget_bot):
+    bot, make, _ = budget_bot
+    model = FakeModel(answer=True, delay=0.05)
+    b = make(model)
+    b.ledger.spent = 0.95  # room for one request; without reservations all 12 would get in
+    replies = []
+    threads = [threading.Thread(target=lambda: replies.append(
+        b.ask_claude(bot.Conversation(), 'Sam', 'hi'))) for _ in range(12)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(replies) == 12 and replies.count('done') == 1 and model.calls == 1
+    assert b.ledger.spent == pytest.approx(0.95 + 0.102)
+    assert b.ledger.reserved == 0
+
+
+def test_failed_request_releases_and_day_rollover_resets(budget_bot):
+    bot, make, day = budget_bot
+    b = make(FakeModel(answer=True))
+
+    def boom(**kw):
+        raise RuntimeError('network down')
+    b.claude = FakeModel()
+    b.claude.beta.messages.create = boom
+    with pytest.raises(RuntimeError):
+        b.ask_claude(bot.Conversation(), 'Sam', 'hi')
+    assert b.ledger.reserved == 0 and b.ledger.spent == 0
+
+    b.ledger.spent = 5.0
+    assert b.ledger.reserve(0) is None
+    day[0] = datetime.date(2026, 12, 7)
+    assert b.ledger.remaining() == bot.DAILY_BUDGET
+    b.claude = FakeModel(answer=True)
+    assert b.ask_claude(bot.Conversation(), 'Sam', 'hi') == 'done'
+
+
+def test_busy_when_all_turn_slots_are_taken(budget_bot, monkeypatch):
+    bot, make, _ = budget_bot
+    b = make(FakeModel(answer=True))
+    b.convs, b.ignored, sent = {}, {}, []
+    b.tg = type('TG', (), {'send': lambda self, chat, text, buttons=None: sent.append(text)})()
+    monkeypatch.setattr(bot, 'TURNS', threading.BoundedSemaphore(1))
+    monkeypatch.setattr(bot, 'TURN_WAIT', 0.01)
+    bot.TURNS.acquire()
+    b.on_message({'from': {'id': 123456789}, 'chat': {'id': 1, 'type': 'private'}, 'text': 'hi'})
+    assert sent == ["I'm busy with other questions. Try again in a minute."]

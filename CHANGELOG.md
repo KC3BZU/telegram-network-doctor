@@ -4,6 +4,15 @@ All notable changes to Network Doctor (telegram-network-doctor). Versions follow
 [semantic versioning](https://semver.org); each release is a `vX.Y.Z` tag with images on GHCR
 and Docker Hub.
 
+## Unreleased
+
+### Fixed
+
+- The daily budget is checked before every model request, not once per message: each request
+  first reserves its worst-case cost and settles to the real cost afterwards, so a long
+  question or several chats at once can overshoot the cap by one request at most. At most
+  `MAX_CONCURRENT_TURNS` (default 4) questions run at once; past that the bot says it's busy. (#8)
+
 ## 0.1.0 (2026-12-06)
 
 First public release.

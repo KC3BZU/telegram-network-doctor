@@ -61,6 +61,10 @@ MODEL = os.environ.get('MODEL', 'claude-sonnet-5-5')
 EFFORT = os.environ.get('EFFORT', 'medium')
 DAILY_BUDGET = float(os.environ.get('DAILY_BUDGET_USD', '1.00'))
 MAX_ROUNDS = int(os.environ.get('MAX_TOOL_ROUNDS', '12'))
+MAX_TOKENS = 16000
+# At most this many questions talk to the model at once; others wait TURN_WAIT s, then get "busy".
+TURNS = threading.BoundedSemaphore(int(os.environ.get('MAX_CONCURRENT_TURNS', '4')))
+TURN_WAIT = 10
 IDLE_RESET = int(os.environ.get('IDLE_RESET_MINUTES', '30')) * 60
 CONTEXT_RESET = int(os.environ.get('CONTEXT_RESET_TOKENS', '80000'))
 PROPOSAL_TTL = 3600
@@ -294,11 +298,18 @@ class Progress:
 
 # ---------------------------------------------------------------- spend + audit
 
+BUDGET_USED_UP = (f'The daily API budget (${DAILY_BUDGET:.2f}) is used up, or held by questions '
+                  'still running. It resets at midnight.')
+
+
 class Ledger:
-    def __init__(self):
-        self.lock = threading.Lock()
+    """Today's spend. Each model request first reserves its worst case (reserve), which fails
+    once spent + reserved reach the cap, and settles to the real cost when it ends (add or
+    release). So concurrent requests can overshoot the cap by at most one request."""
+    def __init__(self, clock=datetime.date.today):
+        self.lock, self.clock = threading.Lock(), clock
         self.path = os.path.join(DATA, 'usage.jsonl')
-        self.today, self.spent = self._day(), 0.0
+        self.today, self.spent, self.reserved = self._day(), 0.0, 0.0
         try:
             with open(self.path) as f:
                 for line in f:
@@ -308,23 +319,43 @@ class Ledger:
         except FileNotFoundError:
             pass
 
-    @staticmethod
-    def _day():
-        return datetime.date.today().isoformat()
+    def _day(self):
+        return self.clock().isoformat()
+
+    def _roll(self):  # call with the lock held
+        if self._day() != self.today:
+            self.today, self.spent, self.reserved = self._day(), 0.0, 0.0
 
     def remaining(self):
         with self.lock:
-            if self._day() != self.today:
-                self.today, self.spent = self._day(), 0.0
-            return DAILY_BUDGET - self.spent
+            self._roll()
+            return DAILY_BUDGET - self.spent - self.reserved
 
-    def add(self, user, usage):
+    def reserve(self, input_tokens):
+        """Hold the worst case for one request: all input written to cache, max_tokens out.
+        Returns the amount held, or None if the budget is used up."""
+        pin, pout = PRICES.get(MODEL, PRICES['claude-opus-5-5'])
+        est = (input_tokens * pin * 1.25 + MAX_TOKENS * pout) / 1e6
+        with self.lock:
+            self._roll()
+            if DAILY_BUDGET - self.spent - self.reserved <= 0:
+                return None
+            self.reserved += est
+            return est
+
+    def release(self, held):
+        with self.lock:
+            self.reserved = max(0.0, self.reserved - held)  # 0 after a day rollover
+
+    def add(self, user, usage, held=0.0):
         pin, pout = PRICES.get(MODEL, PRICES['claude-opus-5-5'])
         u = {k: getattr(usage, k, 0) or 0 for k in
              ('input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens')}
         usd = (u['input_tokens'] * pin + u['cache_creation_input_tokens'] * pin * 1.25
                + u['cache_read_input_tokens'] * pin * 0.05 + u['output_tokens'] * pout) / 1e6
         with self.lock:
+            self._roll()
+            self.reserved = max(0.0, self.reserved - held)
             self.spent += usd
             rec = {'ts': time.time(), 'day': self.today, 'user': user, 'model': MODEL,
                    'usd': round(usd, 5), **u}
@@ -492,11 +523,21 @@ class Bot:
             extra = {'betas': ['server-side-fallback-2026-07-01'], 'fallbacks': FALLBACKS}
 
         for round_no in range(MAX_ROUNDS + 1):
-            resp = self.claude.beta.messages.create(
-                model=MODEL, max_tokens=16000, system=self.system, tools=self.tools,
-                messages=conv.messages, output_config={'effort': EFFORT},
-                cache_control={'type': 'ephemeral'}, **extra)
-            usd = self.ledger.add(who, resp.usage)
+            # ~3 characters per token, on the generous side
+            size = len(self.system) + len(json.dumps([self.tools, conv.messages], default=str))
+            held = self.ledger.reserve(size // 3)
+            if held is None:
+                conv.messages, conv.context_tokens = [], 0
+                return BUDGET_USED_UP
+            try:
+                resp = self.claude.beta.messages.create(
+                    model=MODEL, max_tokens=MAX_TOKENS, system=self.system, tools=self.tools,
+                    messages=conv.messages, output_config={'effort': EFFORT},
+                    cache_control={'type': 'ephemeral'}, **extra)
+            except BaseException:
+                self.ledger.release(held)
+                raise
+            usd = self.ledger.add(who, resp.usage, held)
             u = resp.usage
             conv.context_tokens = (u.input_tokens or 0) + (u.cache_read_input_tokens or 0) + \
                 (u.cache_creation_input_tokens or 0)
@@ -732,22 +773,27 @@ class Bot:
                 conv.messages, conv.context_tokens, conv.notes = [], 0, []
             return self.tg.send(chat_id, 'Fresh start. What\'s up?')
         if self.ledger.remaining() <= 0:
-            return self.tg.send(chat_id, f'The daily API budget (${DAILY_BUDGET:.2f}) is used up. '
-                                         'It resets at midnight.')
-        with conv.lock, Typing(self.tg, chat_id):
-            progress = Progress(self.tg, chat_id)
-            failed = False
+            return self.tg.send(chat_id, BUDGET_USED_UP)
+        with conv.lock:
+            if not TURNS.acquire(timeout=TURN_WAIT):
+                return self.tg.send(chat_id, 'I\'m busy with other questions. Try again in a minute.')
             try:
-                reply = self.ask_claude(conv, who, text, progress)
-            except anthropic.APIStatusError as e:
-                log.error('Claude API error %s: %s', e.status_code, e.message)
-                conv.messages, conv.context_tokens, failed = [], 0, True
-                reply = f'The Claude API returned an error ({e.status_code}): {str(e.message)[:300]}'
-            except anthropic.APIConnectionError as e:
-                log.error('Claude API unreachable: %s', e)
-                conv.messages, conv.context_tokens, failed = [], 0, True
-                reply = 'I could not reach the Claude API. Is the internet up?'
-            progress.done(failed)
+                with Typing(self.tg, chat_id):
+                    progress = Progress(self.tg, chat_id)
+                    failed = False
+                    try:
+                        reply = self.ask_claude(conv, who, text, progress)
+                    except anthropic.APIStatusError as e:
+                        log.error('Claude API error %s: %s', e.status_code, e.message)
+                        conv.messages, conv.context_tokens, failed = [], 0, True
+                        reply = f'The Claude API returned an error ({e.status_code}): {str(e.message)[:300]}'
+                    except anthropic.APIConnectionError as e:
+                        log.error('Claude API unreachable: %s', e)
+                        conv.messages, conv.context_tokens, failed = [], 0, True
+                        reply = 'I could not reach the Claude API. Is the internet up?'
+                    progress.done(failed)
+            finally:
+                TURNS.release()
         self.tg.send(chat_id, reply)
 
     def handle(self, upd):
