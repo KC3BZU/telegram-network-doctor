@@ -364,7 +364,7 @@ python -m pytest tests   # offline tests
 Runtime dependencies are listed in `requirements.txt` and locked, with hashes, in
 `requirements.lock`, which the image installs from. After changing `requirements.txt`, regenerate
 the lock with [uv](https://docs.astral.sh/uv/):
-`uv pip compile requirements.txt --universal --python-version 3.14 --generate-hashes -o requirements.lock`.
+`uv pip compile requirements.txt --universal --python-version 3.15 --generate-hashes -o requirements.lock`.
 GitHub Actions and the Python base image are pinned by digest; Dependabot proposes weekly updates.
 
 Issues and pull requests are welcome.
