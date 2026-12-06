@@ -30,8 +30,8 @@ the bot in Telegram, in their own words, and it:
 - **Answers plainly**: "Yes, the Pi-hole is blocking it, here's why" or "No, the site itself
   is down", with what to do next.
 - **Proposes the fix, and waits for a tap.** When the Pi-hole is the cause and the domain is
-  needed, it sends an allowlist proposal with **Allow** / **Cancel** buttons. Nothing changes
-  until an allowed person taps Allow. Every change gets an **Undo** button.
+  needed, it sends an allowlist proposal with **Allow** / **Cancel** buttons to the person who
+  asked. Nothing changes until they tap Allow. Every change gets an **Undo** button.
 - **Optionally checks your self-hosted services**: "is Jellyfin down?" checks the app
   directly, through your reverse proxy, and its container, and spots a stuck proxy.
 
@@ -75,9 +75,16 @@ How it behaves:
 
 - **Only people you list can use it**, and only in private chats. Anyone else is ignored (their
   Telegram ID is logged, so you can add them).
-- **Pi-hole changes need a person.** An applied change goes into Pi-hole with the comment
-  `network-doctor: <who>: <why>`, is written to `/data/audit.jsonl`, gets an Undo button, and
-  the other allowed users get an FYI. Set `ALLOWLIST_CHANGES=0` and the bot only names the
+- **Pi-hole changes need a person.** A proposal goes to the person who asked, in their private
+  chat, and only their tap on that message counts (anyone else gets "Not yours."). It says which
+  Pi-hole groups it affects: a new entry goes into the Default group, and a removal shows the
+  entry's groups and whether it is enabled. Allow works for an hour. Before applying, and again
+  before Undo, the bot re-reads the entry and refuses if someone changed it in the meantime.
+  An applied change goes into Pi-hole with the comment `network-doctor: <who>: <why>`, is
+  written to `/data/audit.jsonl`, gets an Undo button (for a week) that puts the entry back
+  exactly as it was (groups, enabled state, comment), and the other allowed users get an FYI.
+  Once Pi-hole has taken a change it stays recorded as done even if the audit write or the
+  Telegram message fails; tapping again shows the outcome and never repeats the change. Set `ALLOWLIST_CHANGES=0` and the bot only names the
   entry that would fix it.
 - **It can't restart, reconfigure or reach anything else.** It never gets the Docker socket,
   checks only the service URLs in your `services.yaml`, and won't fetch private addresses with
