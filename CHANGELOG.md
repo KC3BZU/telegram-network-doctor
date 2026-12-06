@@ -10,6 +10,19 @@ and Docker Hub.
   (reachable but failing), the same rule the reverse-proxy check already used. 4xx and
   redirects still count as up. A failing app no longer counts as healthy in the stuck-proxy
   diagnosis. Results carry a new `reachable` field. (#11)
+### Fixed
+
+- Approval buttons only work for the person the proposal was made for, on the message it was
+  sent as; anyone else gets "Not yours." Callback data uses a random proposal id instead of a
+  counter. (#2)
+- Undo of a removal restores the entry exactly (groups, enabled state, comment) instead of
+  re-adding it enabled for the Default group. Proposals show the real scope (the Default group
+  for new entries; the entry's groups and state for removals). Allow and Undo re-read the entry
+  and refuse if it changed since, instead of overwriting someone else's change. (#3)
+- Once Pi-hole accepts a change it is recorded as done before the audit line and Telegram
+  messages are written; a failure there no longer makes a retry repeat the change. A repeated
+  tap reports the saved outcome and retries a failed audit write or message edit. A Pi-hole
+  write that errors is checked against the current entry before deciding whether it took. (#7)
 
 ## 0.1.0 (2026-12-06)
 
