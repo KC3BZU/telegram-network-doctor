@@ -70,7 +70,8 @@ SCENES = {
         "wait a minute, and open the link again.", t='08:12'),
     msg("Proposed change #4127\nAllow: links.mailsend-demo.com (this exact name only)\n"
         "Why: Newsletter links from the school go through this click-tracking domain.\n\n"
-        "This unblocks it for every device in the house.", t='08:12',
+        "Applies to devices in the Pi-hole group Default (#0). On most setups that is "
+        "every device; a device you moved out of that group is not affected.", t='08:12',
         buttons=[['✅ Allow', '✖️ Cancel']]),
 ],
 'not-blocked': [

@@ -4,6 +4,8 @@ import json
 import os
 import sys
 import threading
+import time
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
@@ -63,6 +65,9 @@ class FakePiHole(BaseHTTPRequestHandler):
     password = 'app-pass'
     sessions = set()
     logins = 0
+    allow = []    # allow entries, as Pi-hole v6 returns them
+    writes = 0
+    groups = [{'id': 0, 'name': 'Default'}, {'id': 2, 'name': 'Kids'}]
 
     def log_message(self, *a):
         pass
@@ -75,8 +80,30 @@ class FakePiHole(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
+    def _domain_path(self):
+        parts = self.path.split('?')[0].split('/')  # ['', 'api', 'domains', 'allow', kind, name?]
+        if self.headers.get('X-FTL-SID') in self.sessions and parts[2:4] == ['domains', 'allow']:
+            return parts[4], urllib.parse.unquote(parts[5]) if len(parts) > 5 else None
+        return None, None
+
+    def do_DELETE(self):
+        kind, name = self._domain_path()
+        if not kind:
+            return self._send(401, {})
+        type(self).writes += 1
+        type(self).allow = [e for e in self.allow if (e['kind'], e['domain']) != (kind, name)]
+        self.send_response(204)
+        self.end_headers()
+
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        kind, _ = self._domain_path()
+        if kind:
+            type(self).writes += 1
+            e = {'domain': body['domain'], 'kind': kind, 'type': 'allow', 'comment': body.get('comment'),
+                 'groups': body.get('groups', [0]), 'enabled': body.get('enabled', True)}
+            self.allow.append(e)
+            return self._send(201, {'domains': [e], 'processed': {'errors': [], 'success': [{'item': e['domain']}]}})
         if self.path == '/api/auth':
             type(self).logins += 1
             if body.get('password') != self.password:
@@ -95,12 +122,17 @@ class FakePiHole(BaseHTTPRequestHandler):
             return self._send(200, {'queries': {'total': 100, 'blocked': 7, 'percent_blocked': 7.0},
                                     'gravity': {'domains_being_blocked': 1234, 'last_update': 0},
                                     'clients': {'active': 3}})
+        kind, _ = self._domain_path()
+        if kind:
+            return self._send(200, {'domains': [e for e in self.allow if e['kind'] == kind]})
+        if self.path.startswith('/api/groups'):
+            return self._send(200, {'groups': self.groups})
         self._send(404, {})
 
 
 @pytest.fixture
 def fake_pihole():
-    FakePiHole.sessions, FakePiHole.logins = set(), 0
+    FakePiHole.sessions, FakePiHole.logins, FakePiHole.allow, FakePiHole.writes = set(), 0, [], 0
     srv = HTTPServer(('127.0.0.1', 0), FakePiHole)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     yield f'http://127.0.0.1:{srv.server_port}/api'
@@ -262,3 +294,152 @@ def test_active_tools(env):
     assert 'propose_allowlist_change' not in [t['name'] for t in ro]
     assert 'cache_control' in ro[-1] and 'cache_control' not in bot.TOOL_DEFS[-1]
     assert all('PLACEHOLDER' not in t['description'] for t in ro)
+
+
+# ---------------------------------------------------------------- Pi-hole change approvals
+
+SAM, ROBIN = 123456789, 987654321
+
+
+class FakeTelegram:
+    def __init__(self):
+        self.sent, self.edits, self.answers, self.fail_edit = [], [], [], False
+
+    def send(self, chat_id, text, buttons=None):
+        self.sent.append((chat_id, text, buttons))
+        return {'message_id': 100 + len(self.sent)}
+
+    def edit(self, chat_id, message_id, text, buttons=None):
+        if self.fail_edit:
+            raise RuntimeError('Telegram editMessageText: timed out')
+        self.edits.append((chat_id, message_id, text, buttons))
+
+    def call(self, method, **params):
+        assert method == 'answerCallbackQuery'
+        self.answers.append(params['text'])
+
+
+@pytest.fixture
+def approvals(env, fake_pihole, monkeypatch):
+    bot = load_bot()
+    monkeypatch.setattr(tools, '_client', tools.PiHole(fake_pihole, 'app-pass'))
+    b = bot.Bot.__new__(bot.Bot)
+    b.tg, b.proposals, b.plock, b.next_id = FakeTelegram(), {}, threading.Lock(), 0
+    conv = bot.Conversation()
+    conv.chat_id = conv.uid = SAM          # a private chat's id is the user's id
+    return bot, b, conv
+
+
+def propose(b, conv, **a):
+    b.propose(conv, 'Sam', {'reason': 'testing', **a})
+    chat, text, buttons = b.tg.sent[-1]
+    return text, buttons[0][0]['callback_data'], 100 + len(b.tg.sent)
+
+
+def tap(b, data, mid, uid=SAM, chat=SAM):
+    b.on_callback({'id': 'cq', 'from': {'id': uid}, 'data': data,
+                   'message': {'message_id': mid, 'chat': {'id': chat}}})
+    return b.tg.answers[-1]
+
+
+def audit_lines(env):
+    f = env / 'audit.jsonl'
+    return [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
+
+
+def test_add_shows_group_scope_and_opaque_id(approvals):
+    bot, b, conv = approvals
+    text, data, mid = propose(b, conv, action='add', domain='shop.example.com')
+    assert 'Default (#0)' in text and 'every device in the house' not in text
+    pid = data.split(':')[1]
+    assert len(pid) >= 10 and not pid.isdigit() and '#1' in text
+    assert tap(b, data, mid) == 'Done.'
+    assert FakePiHole.allow[0]['groups'] == [0] and FakePiHole.allow[0]['enabled'] is True
+    assert b.proposals[pid]['state'] == 'applied'
+
+
+def test_undo_restores_disabled_group_entry(approvals, env):
+    bot, b, conv = approvals
+    FakePiHole.allow = [{'domain': 'shop.example.com', 'kind': 'exact', 'type': 'allow',
+                         'comment': 'kids tablet only', 'groups': [2], 'enabled': False}]
+    text, data, mid = propose(b, conv, action='remove', domain='shop.example.com')
+    assert 'Kids (#2)' in text and 'disabled' in text
+    assert tap(b, data, mid) == 'Done.' and FakePiHole.allow == []
+    undo = b.tg.edits[-1][3][0][0]['callback_data']
+    assert tap(b, undo, mid) == 'Undone.'
+    e = FakePiHole.allow[0]
+    assert (e['groups'], e['enabled'], e['comment']) == ([2], False, 'kids tablet only')
+    assert [r['action'] for r in audit_lines(env)] == ['remove', 'undo-remove (restored)']
+    assert tap(b, undo, mid) == 'Already undone.' and FakePiHole.writes == 2
+
+
+def test_delivery_failures_after_apply_keep_it_applied(approvals, env, monkeypatch):
+    bot, b, conv = approvals
+    text, data, mid = propose(b, conv, action='add', domain='shop.example.com')
+    real_audit = bot.audit
+    monkeypatch.setattr(bot, 'audit', lambda **r: (_ for _ in ()).throw(OSError('disk full')))
+    b.tg.fail_edit = True
+    assert tap(b, data, mid) == 'Done.'
+    p = b.proposals[data.split(':')[1]]
+    assert p['state'] == 'applied' and FakePiHole.writes == 1 and b.tg.edits == []
+    monkeypatch.setattr(bot, 'audit', real_audit)
+    b.tg.fail_edit = False
+    assert tap(b, data, mid) == 'Already applied.'      # duplicate tap: no second write...
+    assert FakePiHole.writes == 1 and len(FakePiHole.allow) == 1
+    assert [r['action'] for r in audit_lines(env)] == ['add']   # ...but audit and edit retried
+    assert '✅ Done' in b.tg.edits[-1][2] and b.tg.edits[-1][3]
+
+
+def test_ambiguous_write_is_reconciled(approvals, monkeypatch):
+    bot, b, conv = approvals
+    real_add = tools.allowlist_add
+
+    def took_then_timed_out(*a):
+        real_add(*a)
+        raise tools.ToolError('Pi-hole API unreachable (timed out)')
+    monkeypatch.setattr(tools, 'allowlist_add', took_then_timed_out)
+    text, data, mid = propose(b, conv, action='add', domain='a.example.com')
+    assert tap(b, data, mid) == 'Done.' and b.proposals[data[3:]]['state'] == 'applied'
+
+    monkeypatch.setattr(tools, 'allowlist_add', lambda *a: (_ for _ in ()).throw(tools.ToolError('refused')))
+    text, data, mid = propose(b, conv, action='add', domain='b.example.com')
+    assert tap(b, data, mid).startswith('Failed, nothing changed')
+    assert b.proposals[data[3:]]['state'] == 'pending'
+    monkeypatch.setattr(tools, 'allowlist_add', real_add)
+    assert tap(b, data, mid) == 'Done.' and len(FakePiHole.allow) == 2
+
+
+def test_wrong_actor_or_message_rejected(approvals):
+    bot, b, conv = approvals
+    text, data, mid = propose(b, conv, action='add', domain='shop.example.com')
+    assert tap(b, data, mid, uid=ROBIN, chat=ROBIN) == 'Not yours.'
+    assert tap(b, data, mid, uid=ROBIN) == 'Not yours.'
+    assert tap(b, data, mid + 1) == 'Not yours.'
+    assert tap(b, data, mid, chat=ROBIN) == 'Not yours.'
+    assert tap(b, data, mid, uid=555) == 'Not allowed.'
+    assert 'expired' in tap(b, 'ok:guessed', mid)
+    assert 'expired' in tap(b, 'ok:1', mid)
+    assert FakePiHole.writes == 0 and b.proposals[data[3:]]['state'] == 'pending'
+
+
+def test_expired_and_stale_refused(approvals):
+    bot, b, conv = approvals
+    text, data, mid = propose(b, conv, action='add', domain='old.example.com')
+    b.proposals[data[3:]]['created'] = time.time() - bot.PROPOSAL_TTL - 1
+    assert tap(b, data, mid) == 'Expired.' and FakePiHole.writes == 0
+
+    text, data, mid = propose(b, conv, action='add', domain='shop.example.com')
+    theirs = {'domain': 'shop.example.com', 'kind': 'exact', 'type': 'allow', 'comment': 'admin',
+              'groups': [2], 'enabled': True}
+    FakePiHole.allow.append(theirs)                     # an admin added it meanwhile
+    assert tap(b, data, mid) == 'Pi-hole changed since. Ask again.'
+    assert FakePiHole.allow == [theirs] and FakePiHole.writes == 0
+    assert 'Nothing was overwritten' in b.tg.edits[-1][2]
+
+    FakePiHole.allow = []
+    text, data, mid = propose(b, conv, action='add', domain='shop.example.com')
+    assert tap(b, data, mid) == 'Done.'
+    FakePiHole.allow[0]['enabled'] = False              # changed after it was applied
+    undo = b.tg.edits[-1][3][0][0]['callback_data']
+    assert tap(b, undo, mid) == 'Pi-hole changed since. Ask again.'
+    assert len(FakePiHole.allow) == 1 and FakePiHole.writes == 1
