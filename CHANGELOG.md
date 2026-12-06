@@ -19,6 +19,10 @@ and Docker Hub.
   messages are written; a failure there no longer makes a retry repeat the change. A repeated
   tap reports the saved outcome and retries a failed audit write or message edit. A Pi-hole
   write that errors is checked against the current entry before deciding whether it took. (#7)
+- Pi-hole API requests (the password login and requests carrying the session ID) no longer
+  follow redirects. Python's default would re-send the session header to the new address,
+  even another host or plain `http://`. A redirect is now an error naming both addresses; set
+  `PIHOLE_URL` to the final address. Website and service checks are unchanged.
 
 ## 0.1.0 (2026-12-06)
 
