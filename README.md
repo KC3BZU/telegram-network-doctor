@@ -10,10 +10,10 @@ that checks your Pi-hole and network and answers in plain words.</b></p>
 <p align="center">
   <a href="https://github.com/KC3BZU/telegram-network-doctor/releases"><img src="https://img.shields.io/github/v/release/KC3BZU/telegram-network-doctor?style=flat-square&color=2bb3a0" alt="Release"></a>
   <a href="https://github.com/KC3BZU/telegram-network-doctor/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/KC3BZU/telegram-network-doctor/ci.yml?style=flat-square&label=build" alt="Build"></a>
-  <a href="https://hub.docker.com/r/kc3bzu/telegram-network-doctor"><img src="https://img.shields.io/docker/pulls/kc3bzu/telegram-network-doctor?style=flat-square&color=2bb3a0&logo=docker&logoColor=white" alt="Docker pulls"></a>
+  <a href="https://hub.docker.com/r/kc3bzu/telegram-network-doctor"><img src="https://img.shields.io/docker/pulls/kc3bzu/telegram-network-doctor?cacheSeconds=3600&style=flat-square&color=2bb3a0&logo=docker&logoColor=white" alt="Docker pulls"></a>
   <a href="https://github.com/KC3BZU/telegram-network-doctor/pkgs/container/telegram-network-doctor"><img src="https://img.shields.io/badge/ghcr.io-kc3bzu%2Ftelegram--network--doctor-2bb3a0?style=flat-square&logo=github" alt="GHCR"></a>
   <img src="https://img.shields.io/badge/arch-amd64%20%7C%20arm64-555555?style=flat-square" alt="amd64 | arm64">
-  <a href="https://github.com/KC3BZU/telegram-network-doctor/blob/main/LICENSE"><img src="https://img.shields.io/github/license/KC3BZU/telegram-network-doctor?style=flat-square&color=555555" alt="MIT license"></a>
+  <a href="https://github.com/KC3BZU/telegram-network-doctor/blob/main/LICENSE"><img src="https://img.shields.io/github/license/KC3BZU/telegram-network-doctor?cacheSeconds=86400&style=flat-square&color=555555" alt="MIT license"></a>
 </p>
 
 A Pi-hole makes the whole house faster and quieter, until a link in an email won't open, a
