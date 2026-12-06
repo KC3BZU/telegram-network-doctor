@@ -30,8 +30,8 @@ the bot in Telegram, in their own words, and it:
 - **Answers plainly**: "Yes, the Pi-hole is blocking it, here's why" or "No, the site itself
   is down", with what to do next.
 - **Proposes the fix, and waits for a tap.** When the Pi-hole is the cause and the domain is
-  needed, it sends an allowlist proposal with **Allow** / **Cancel** buttons. Nothing changes
-  until an allowed person taps Allow. Every change gets an **Undo** button.
+  needed, it sends an allowlist proposal with **Allow** / **Cancel** buttons to the person who
+  asked. Nothing changes until they tap Allow. Every change gets an **Undo** button.
 - **Optionally checks your self-hosted services**: "is Jellyfin down?" checks the app
   directly, through your reverse proxy, and its container, and spots a stuck proxy.
 
@@ -75,9 +75,16 @@ How it behaves:
 
 - **Only people you list can use it**, and only in private chats. Anyone else is ignored (their
   Telegram ID is logged, so you can add them).
-- **Pi-hole changes need a person.** An applied change goes into Pi-hole with the comment
-  `network-doctor: <who>: <why>`, is written to `/data/audit.jsonl`, gets an Undo button, and
-  the other allowed users get an FYI. Set `ALLOWLIST_CHANGES=0` and the bot only names the
+- **Pi-hole changes need a person.** A proposal goes to the person who asked, in their private
+  chat, and only their tap on that message counts (anyone else gets "Not yours."). It says which
+  Pi-hole groups it affects: a new entry goes into the Default group, and a removal shows the
+  entry's groups and whether it is enabled. Allow works for an hour. Before applying, and again
+  before Undo, the bot re-reads the entry and refuses if someone changed it in the meantime.
+  An applied change goes into Pi-hole with the comment `network-doctor: <who>: <why>`, is
+  written to `/data/audit.jsonl`, gets an Undo button (for a week) that puts the entry back
+  exactly as it was (groups, enabled state, comment), and the other allowed users get an FYI.
+  Once Pi-hole has taken a change it stays recorded as done even if the audit write or the
+  Telegram message fails; tapping again shows the outcome and never repeats the change. Set `ALLOWLIST_CHANGES=0` and the bot only names the
   entry that would fix it.
 - **It can't restart, reconfigure or reach anything else.** It never gets the Docker socket,
   checks only the service URLs in your `services.yaml`, and won't fetch private addresses with
@@ -252,8 +259,8 @@ proxy outright. Full example:
 
 ### Container status
 
-The bot never gets the Docker socket. Instead, an optional helper container (`docker:cli`, no
-network, read-only socket) writes `docker ps` plus a few `docker inspect` fields (state, health,
+The bot never gets the Docker socket. Instead, an optional helper container
+(`docker:29.10.1-cli`, pinned by digest; no network, read-only socket) writes `docker ps` plus a few `docker inspect` fields (state, health,
 restarts, exit code, OOM kill; no environment variables, mounts or logs) to a shared volume
 every 30 s, and the bot reads that. The helper is in the repo's
 [`docker-compose.yaml`](https://github.com/KC3BZU/telegram-network-doctor/blob/main/docker-compose.yaml),
@@ -320,6 +327,13 @@ mounted at `/run/secrets/<name in lower case>`.
 | `LOG_LEVEL` | `INFO` | `DEBUG` adds message content to the log (see [Privacy](#privacy)). |
 | `TZ` | `Etc/UTC` | |
 
+Plain `http://` for `PIHOLE_URL` is fine on a trusted home LAN; `https://` works too, with
+certificate checks unless `PIHOLE_VERIFY_TLS=0`. Pi-hole API requests carry the password or
+session ID, so they never follow redirects: they can't be sent on to another host or
+downgraded to `http://`. Point `PIHOLE_URL` at the final address, with the right scheme and
+port (e.g. `https://192.168.1.5` if Pi-hole redirects HTTP to HTTPS): a redirect shows up as
+an error naming both addresses.
+
 Spend figures are estimates from token counts; the Anthropic Console has the real bill.
 
 ## Privacy
@@ -342,8 +356,15 @@ always keep their full records (who, what, and why).
 ```sh
 git clone https://github.com/KC3BZU/telegram-network-doctor && cd telegram-network-doctor
 docker build -t network-doctor:local .
-pip install -r requirements.txt pytest && python -m pytest tests   # offline tests
+pip install --require-hashes --no-deps -r requirements.lock && pip install pytest
+python -m pytest tests   # offline tests
 ```
+
+Runtime dependencies are listed in `requirements.txt` and locked, with hashes, in
+`requirements.lock`, which the image installs from. After changing `requirements.txt`, regenerate
+the lock with [uv](https://docs.astral.sh/uv/):
+`uv pip compile requirements.txt --universal --python-version 3.14 --generate-hashes -o requirements.lock`.
+GitHub Actions and the Python base image are pinned by digest; Dependabot proposes weekly updates.
 
 Issues and pull requests are welcome.
 

@@ -6,11 +6,33 @@ and Docker Hub.
 
 ## Unreleased
 
+### Fixed
+
+- Approval buttons only work for the person the proposal was made for, on the message it was
+  sent as; anyone else gets "Not yours." Callback data uses a random proposal id instead of a
+  counter. (#2)
+- Undo of a removal restores the entry exactly (groups, enabled state, comment) instead of
+  re-adding it enabled for the Default group. Proposals show the real scope (the Default group
+  for new entries; the entry's groups and state for removals). Allow and Undo re-read the entry
+  and refuse if it changed since, instead of overwriting someone else's change. (#3)
+- Once Pi-hole accepts a change it is recorded as done before the audit line and Telegram
+  messages are written; a failure there no longer makes a retry repeat the change. A repeated
+  tap reports the saved outcome and retries a failed audit write or message edit. A Pi-hole
+  write that errors is checked against the current entry before deciding whether it took. (#7)
+- Pi-hole API requests (the password login and requests carrying the session ID) no longer
+  follow redirects. Python's default would re-send the session header to the new address,
+  even another host or plain `http://`. A redirect is now an error naming both addresses; set
+  `PIHOLE_URL` to the final address. Website and service checks are unchanged.
+
 ### Changed
 
 - The log no longer contains domains, device names or IPs, people's names, tool arguments or
   output, or reply text at the default level: tool lines show name, duration, outcome and
   result size. `LOG_LEVEL=DEBUG` brings the detail back. (#6)
+- Build inputs are pinned: workflow actions by commit SHA, the Python base image by digest,
+  and runtime dependencies (direct and transitive) with hashes in `requirements.lock`.
+  Dependabot proposes weekly updates. (#1)
+- Optional status helper in `docker-compose.yaml` pinned to `docker:29.10.1-cli` by digest.
 
 ## 0.1.0 (2026-12-06)
 

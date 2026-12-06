@@ -39,8 +39,9 @@ services:
   # exit code, OOM; no environment variables, mounts or logs) to the shared `status` volume
   # every 30 s. No network. The bot never sees the Docker socket. To use it, uncomment this
   # service, the `status:` volume at the bottom, and the `status:/status:ro` line above.
+  # Trust boundary: only this helper has the Docker socket; it has no network, runs a fixed loop.
   # network-doctor-status:
-  #   image: docker:cli
+  #   image: docker:29.10.1-cli@sha256:4e60c31615e83523afbb59773b25d055c0da9edcd5f80a4c6a6eebad49de1a25
   #   container_name: network-doctor-status
   #   network_mode: none
   #   restart: unless-stopped

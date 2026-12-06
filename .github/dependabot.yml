@@ -1,0 +1,17 @@
+# Keeps the pinned inputs current: action SHAs in .github/workflows, the Python base image
+# digest in the Dockerfile, and requirements.txt. After a pip update, regenerate
+# requirements.lock (README.md, "Building locally"); CI fails until it matches.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: pip
+    directory: /
+    schedule:
+      interval: weekly
