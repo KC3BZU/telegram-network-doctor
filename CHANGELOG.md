@@ -4,6 +4,14 @@ All notable changes to Network Doctor (telegram-network-doctor). Versions follow
 [semantic versioning](https://semver.org); each release is a `vX.Y.Z` tag with images on GHCR
 and Docker Hub.
 
+## Unreleased
+
+### Changed
+
+- The log no longer contains domains, device names or IPs, people's names, tool arguments or
+  output, or reply text at the default level: tool lines show name, duration, outcome and
+  result size. `LOG_LEVEL=DEBUG` brings the detail back. (#6)
+
 ## 0.1.0 (2026-12-06)
 
 First public release.

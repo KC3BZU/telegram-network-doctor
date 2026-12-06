@@ -136,6 +136,9 @@ def build_system_prompt(users, notes, lan_dns, services_on, containers_on, allow
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
 log = logging.getLogger('network-doctor')
+# INFO (default) logs tool names, timings, sizes and outcomes only. DEBUG adds content: tool
+# arguments and output, replies, audit records, and alert text. Libraries stay at INFO.
+log.setLevel(os.environ.get('LOG_LEVEL', 'INFO').strip().upper() or 'INFO')
 
 
 class Redact(logging.Filter):
@@ -337,7 +340,8 @@ def audit(**rec):
     rec = {'ts': datetime.datetime.now().astimezone().isoformat(timespec='seconds'), **rec}
     with open(os.path.join(DATA, 'audit.jsonl'), 'a') as f:
         f.write(json.dumps(rec) + '\n')
-    log.info('AUDIT %s', rec)
+    log.info('AUDIT %s recorded (proposal #%s)', rec.get('action'), rec.get('proposal'))
+    log.debug('AUDIT %s', rec)
 
 
 # ---------------------------------------------------------------- Claude tools
@@ -500,7 +504,7 @@ class Bot:
             u = resp.usage
             conv.context_tokens = (u.input_tokens or 0) + (u.cache_read_input_tokens or 0) + \
                 (u.cache_creation_input_tokens or 0)
-            log.info('claude %s round=%d stop=%s in=%s cache_r=%s cache_w=%s out=%s $%.4f', who,
+            log.info('claude round=%d stop=%s in=%s cache_r=%s cache_w=%s out=%s $%.4f',
                      round_no, resp.stop_reason, u.input_tokens, u.cache_read_input_tokens,
                      u.cache_creation_input_tokens, u.output_tokens, usd)
             conv.messages.append({'role': 'assistant', 'content': resp.content})
@@ -513,7 +517,8 @@ class Bot:
             calls = [b for b in resp.content if b.type == 'tool_use']
             said = '\n\n'.join(b.text for b in resp.content if b.type == 'text').strip()
             if resp.stop_reason != 'tool_use' or not calls:
-                log.info('reply to %s (%d chars): %s', who, len(said), said[:300].replace('\n', ' '))
+                log.info('reply: %d chars after %d rounds', len(said), round_no + 1)
+                log.debug('reply to %s: %s', who, said[:300].replace('\n', ' '))
                 return said or '(no answer)'
             if progress:
                 progress.used = True
@@ -544,26 +549,34 @@ class Bot:
         return 'I ran out of steps on that one. Ask again, maybe more specifically.'
 
     def run_tool(self, conv, who, name, args):
-        log.info('tool %s %s', name, json.dumps(args)[:300])
+        log.debug('tool %s args %s', name, json.dumps(args)[:300])
+        t0 = time.monotonic()
         try:
             if name == 'propose_allowlist_change':
                 if not ALLOW_CHANGES:
                     return 'allowlist changes are turned off (ALLOWLIST_CHANGES=0)', True
-                return self.propose(conv, who, args), False
+                said = self.propose(conv, who, args)
+                log.info('tool %s ok in %.1fs', name, time.monotonic() - t0)
+                return said, False
             fn = READ_TOOLS.get(name)
             if not fn:
                 return f'unknown tool {name}', True
-            t0 = time.monotonic()
-            out = json.dumps(fn(args), default=str)
-            log.info('tool %s took %.1fs -> %s', name, time.monotonic() - t0, out[:400])
+            res = fn(args)
+            out = json.dumps(res, default=str)
+            items = f', {len(res)} items' if isinstance(res, list) else ''
+            log.info('tool %s ok in %.1fs: %d chars%s', name, time.monotonic() - t0, len(out), items)
+            log.debug('tool %s -> %s', name, out[:400])
             return out[:20000], False
         except tools.ToolError as e:
-            log.info('tool %s error: %s', name, e)
+            log.info('tool %s error in %.1fs', name, time.monotonic() - t0)
+            log.debug('tool %s error: %s', name, e)
             return str(e), True
         except (KeyError, TypeError, ValueError) as e:
+            log.info('tool %s bad arguments (%s)', name, type(e).__name__)
             return f'bad arguments: {e}', True
         except Exception as e:  # keep the conversation alive
-            log.exception('tool %s failed', name)
+            # The message can carry a domain or URL: the traceback only at DEBUG.
+            log.error('tool %s failed: %s', name, type(e).__name__, exc_info=log.isEnabledFor(logging.DEBUG))
             return f'tool failed: {type(e).__name__}: {e}', True
 
     # ---- proposals
@@ -693,7 +706,8 @@ class Bot:
                 self.tg.send(uid, text)
             except RuntimeError as e:
                 log.warning('health alert to %s failed: %s', uid, e)
-        log.info('health alert sent: %s', text[:200].replace('\n', ' '))
+        log.info('health alert sent (%d chars)', len(text))
+        log.debug('health alert: %s', text[:200].replace('\n', ' '))
 
     # ---- messages
 
@@ -705,9 +719,9 @@ class Bot:
             if time.time() - self.ignored.get(uid, 0) > 3600:
                 self.ignored[uid] = time.time()
                 f = m.get('from') or {}
-                log.warning('IGNORED message from user id=%s name=%r username=%r chat_type=%s '
-                            '(add the id to TELEGRAM_ALLOWED_USERS to let them in)', uid, f.get('first_name'),
-                            f.get('username'), chat.get('type'))
+                log.warning('IGNORED message from user id=%s chat_type=%s '
+                            '(add the id to TELEGRAM_ALLOWED_USERS to let them in)', uid, chat.get('type'))
+                log.debug('IGNORED user id=%s is name=%r username=%r', uid, f.get('first_name'), f.get('username'))
             return
         text = (m.get('text') or '').strip()
         chat_id = chat['id']
@@ -767,7 +781,7 @@ class Bot:
         me = self.tg.call('getMe')
         log.info('running as @%s; model %s effort %s; budget $%.2f/day; allowed users: %s',
                  me.get('username'), MODEL, EFFORT, DAILY_BUDGET,
-                 ', '.join(USERS.values()) or 'NONE (enrollment: IDs of senders get logged)')
+                 len(USERS) or 'NONE (enrollment: IDs of senders get logged)')
         try:
             st = tools.pihole_status()
             log.info('Pi-hole API OK at %s: blocking %s, %s domains on blocklists',

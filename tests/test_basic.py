@@ -1,6 +1,7 @@
 """Offline tests: no Telegram or Anthropic calls; Pi-hole is a local fake HTTP server."""
 import importlib
 import json
+import logging
 import os
 import sys
 import threading
@@ -262,3 +263,57 @@ def test_active_tools(env):
     assert 'propose_allowlist_change' not in [t['name'] for t in ro]
     assert 'cache_control' in ro[-1] and 'cache_control' not in bot.TOOL_DEFS[-1]
     assert all('PLACEHOLDER' not in t['description'] for t in ro)
+
+
+# ---------------------------------------------------------------- logging
+
+class FakeModel:
+    """Plays back canned responses in place of the Anthropic client."""
+    def __init__(self, *responses):
+        from types import SimpleNamespace as NS
+        self.NS, self.responses = NS, list(responses)
+        self.beta = NS(messages=NS(create=self.create))
+
+    def create(self, **kw):
+        stop, blocks = self.responses.pop(0)
+        usage = self.NS(input_tokens=100, output_tokens=50, cache_creation_input_tokens=0,
+                        cache_read_input_tokens=0)
+        return self.NS(stop_reason=stop, usage=usage, content=[self.NS(**b) for b in blocks])
+
+
+def fake_bot(bot, model):
+    b = object.__new__(bot.Bot)
+    b.claude, b.ledger, b.system, b.tools = model, bot.Ledger(), 'sys', []
+    return b
+
+
+def run_tool_turn(bot, monkeypatch):
+    monkeypatch.setitem(bot.READ_TOOLS, 'recent_queries', lambda a: [
+        {'domain': 'secret-shop.example.com', 'clients': ['robins-iphone', '192.0.2.44']}])
+    model = FakeModel(
+        ('tool_use', [{'type': 'tool_use', 'id': 't1', 'name': 'recent_queries',
+                       'input': {'client': 'robins-iphone', 'domain_contains': 'secret-shop'}}]),
+        ('end_turn', [{'type': 'text', 'text': 'secret-shop.example.com is blocked on robins-iphone.'}]))
+    reply = fake_bot(bot, model).ask_claude(bot.Conversation(), 'Robin', 'why is secret-shop down?')
+    assert 'secret-shop' in reply
+
+
+SENSITIVE = ('secret-shop', 'robins-iphone', '192.0.2.44', 'Robin')
+
+
+def test_info_logs_have_no_content(env, monkeypatch, caplog):
+    monkeypatch.delenv('LOG_LEVEL', raising=False)
+    bot = load_bot()
+    caplog.set_level(logging.DEBUG)  # capture everything the bot's own level lets through
+    run_tool_turn(bot, monkeypatch)
+    text = caplog.text
+    assert 'tool recent_queries ok in' in text and '1 items' in text and 'reply: ' in text
+    assert not [s for s in SENSITIVE if s in text], text
+
+
+def test_debug_logs_have_content(env, monkeypatch, caplog):
+    monkeypatch.setenv('LOG_LEVEL', 'debug')
+    bot = load_bot()
+    caplog.set_level(logging.DEBUG)
+    run_tool_turn(bot, monkeypatch)
+    assert all(s in caplog.text for s in SENSITIVE), caplog.text
