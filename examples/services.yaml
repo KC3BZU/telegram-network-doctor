@@ -1,0 +1,31 @@
+# Optional: the self-hosted services the bot may check (mount this folder at /config).
+# Each service can have:
+#   url         checked directly: does the app itself answer?
+#   proxy_url   the address people use, through your reverse proxy (certificate verified)
+#   containers  container names to report on (needs the status helper, see README)
+#   verify_tls  false for a self-signed certificate
+# Only these URLs are ever fetched; the bot can't be talked into probing other LAN addresses.
+
+# proxy_ip: 192.168.1.5        # optional: connect to the reverse proxy here for every proxy_url
+
+services:
+  - name: jellyfin
+    what: Jellyfin media server
+    url: http://192.168.1.5:8096/health
+    proxy_url: https://jellyfin.home.example.com/health
+    containers: [jellyfin]
+
+  - name: home-assistant
+    what: Home Assistant
+    url: http://192.168.1.6:8123/
+    containers: [homeassistant]
+
+  - name: pihole
+    what: Pi-hole admin page
+    url: http://192.168.1.5/admin/
+    containers: [pihole]
+
+  - name: proxy
+    what: Reverse proxy (the front door for the *.home.example.com sites)
+    proxy_url: https://proxy.home.example.com/
+    containers: [traefik]

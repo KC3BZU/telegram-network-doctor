@@ -1,0 +1,51 @@
+{
+  "asset": {
+    "filename": "networkdoctor-logo.png",
+    "media_type": "image/png",
+    "width_px": 1254,
+    "height_px": 1254,
+    "size_bytes": 1455064,
+    "sha256": "ba6185cfac1a9b4613f47e1b98fb6cb337e22a5f1224f0f9b45d08ca5862653d"
+  },
+  "generation": {
+    "created_at_utc": "2026-12-06T16:18:11.046801977Z",
+    "software_agent_reported_by_c2pa": {
+      "name": "ChatGPT",
+      "version": "gpt-image"
+    },
+    "digital_source_type": "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia",
+    "human_role": "Requested the project mascot, steered the outfit concepts, and selected the bush baby doctor design.",
+    "packaging": "The final generated PNG was copied byte for byte and renamed. The embedded Content Credentials were preserved."
+  },
+  "c2pa_inspection": {
+    "active_manifest": "urn:c2pa:efc8b00f-3a3f-4086-9421-7e1e930e3513",
+    "claim_generator": "OpenAI Media Service API",
+    "signature_reported_by_manifest": {
+      "alg": "Es256",
+      "cert_serial_number": "471440979205905794604524502504016020624908622401",
+      "common_name": "OpenAI Media Service",
+      "issuer": "OpenAI OpCo, LLC",
+      "time": "2026-12-06T16:18:11.053702+00:00"
+    },
+    "validator": "c2pa-python 0.39.1, default settings and trust configuration",
+    "validation_state": "Valid",
+    "active_manifest_status_codes": {
+      "failure": [
+        "signingCredential.untrusted"
+      ],
+      "informational": [
+        "signingCredential.ocsp.skipped",
+        "timeStamp.untrusted"
+      ],
+      "success": [
+        "timeStamp.validated",
+        "claimSignature.insideValidity",
+        "claimSignature.validated",
+        "assertion.hashedURI.match",
+        "assertion.hashedURI.match",
+        "assertion.hashedURI.match",
+        "assertion.dataHash.match"
+      ]
+    }
+  }
+}

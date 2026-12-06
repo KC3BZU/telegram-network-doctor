@@ -1,0 +1,73 @@
+# Sample Compose file for telegram-network-doctor. Copy .env.example to .env and fill it in.
+# Settings that aren't secret live under `environment:` below; see README.md for all of them.
+services:
+  network-doctor:
+    image: ghcr.io/kc3bzu/telegram-network-doctor:latest
+    # build: .                          # or build from a checkout of this repo
+    container_name: network-doctor
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      TZ: Etc/UTC                       # your time zone (the daily budget resets at local midnight)
+      PIHOLE_URL: http://pihole         # Pi-hole's web address as this container sees it
+      # PIHOLE_DNS: 192.168.1.5         # where to send DNS queries; default: PIHOLE_URL's host
+      # LAN_DNS: 192.168.1.1            # optional unfiltered resolver to compare with (your router)
+      MODEL: claude-sonnet-5-5          # or claude-opus-5-5 / claude-haiku-5-5
+      DAILY_BUDGET_USD: "1.00"          # the bot stops answering for the day past this (estimate)
+      ALLOWLIST_CHANGES: "1"            # 0 = never offer Pi-hole changes, only explain
+    volumes:
+      - network-doctor-data:/data       # usage.jsonl, audit.jsonl
+      # - ./config:/config:ro           # optional: services.yaml and network.md (see examples/)
+      # - status:/status:ro             # optional: container status from the helper below
+    # Hardening: the app needs no privileges and writes only to /data and /tmp.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    logging:
+      driver: json-file
+      options:
+        max-size: 5m
+        max-file: "3"
+
+  # Optional: lets the bot answer "is X running?". The only piece with Docker access: a fixed
+  # loop that writes `docker ps` and a few `docker inspect` fields (state, health, restarts,
+  # exit code, OOM; no environment variables, mounts or logs) to the shared `status` volume
+  # every 30 s. No network. The bot never sees the Docker socket. To use it, uncomment this
+  # service, the `status:` volume at the bottom, and the `status:/status:ro` line above.
+  # network-doctor-status:
+  #   image: docker:cli
+  #   container_name: network-doctor-status
+  #   network_mode: none
+  #   restart: unless-stopped
+  #   read_only: true
+  #   cap_drop:
+  #     - ALL
+  #   security_opt:
+  #     - no-new-privileges:true
+  #   mem_limit: 64m
+  #   volumes:
+  #     - /var/run/docker.sock:/var/run/docker.sock:ro
+  #     - status:/status
+  #   entrypoint:
+  #     - sh
+  #     - -c
+  #     - |
+  #       PS='{"name":{{json .Names}},"state":{{json .State}},"status":{{json .Status}},"image":{{json .Image}},"project":{{json (.Label "com.docker.compose.project")}}}'
+  #       IN='{"name":{{json .Name}},"health":{{if .State.Health}}{{json .State.Health.Status}}{{else}}null{{end}},"restarts":{{.RestartCount}},"started":{{json .State.StartedAt}},"exit_code":{{.State.ExitCode}},"oom_killed":{{.State.OOMKilled}}}'
+  #       while :; do
+  #         docker ps -a --format "$$PS" > /status/ps.tmp &&
+  #         docker inspect --format "$$IN" $$(docker ps -aq) > /status/inspect.tmp &&
+  #         mv /status/inspect.tmp /status/inspect.jsonl && mv /status/ps.tmp /status/ps.jsonl ||
+  #         echo "$$(date) snapshot failed" >&2
+  #         sleep 30
+  #       done
+
+volumes:
+  network-doctor-data:
+    name: network-doctor-data
+  # status:

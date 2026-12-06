@@ -1,0 +1,347 @@
+<p align="center">
+  <img src="https://raw.githubusercontent.com/KC3BZU/telegram-network-doctor/main/assets/networkdoctor-logo.png" alt="Network Doctor logo: a bush baby in a white coat with a head mirror and an Ethernet-cable stethoscope" width="200">
+</p>
+
+<h1 align="center">Network Doctor</h1>
+
+<p align="center"><b>A Telegram bot your household can ask "why won't this load?",<br>
+that checks your Pi-hole and network and answers in plain words.</b></p>
+
+<p align="center">
+  <a href="https://github.com/KC3BZU/telegram-network-doctor/releases"><img src="https://img.shields.io/github/v/release/KC3BZU/telegram-network-doctor?style=flat-square&color=2bb3a0" alt="Release"></a>
+  <a href="https://github.com/KC3BZU/telegram-network-doctor/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/KC3BZU/telegram-network-doctor/ci.yml?style=flat-square&label=build" alt="Build"></a>
+  <a href="https://hub.docker.com/r/kc3bzu/telegram-network-doctor"><img src="https://img.shields.io/docker/pulls/kc3bzu/telegram-network-doctor?style=flat-square&color=2bb3a0&logo=docker&logoColor=white" alt="Docker pulls"></a>
+  <a href="https://github.com/KC3BZU/telegram-network-doctor/pkgs/container/telegram-network-doctor"><img src="https://img.shields.io/badge/ghcr.io-kc3bzu%2Ftelegram--network--doctor-2bb3a0?style=flat-square&logo=github" alt="GHCR"></a>
+  <img src="https://img.shields.io/badge/arch-amd64%20%7C%20arm64-555555?style=flat-square" alt="amd64 | arm64">
+  <a href="https://github.com/KC3BZU/telegram-network-doctor/blob/main/LICENSE"><img src="https://img.shields.io/github/license/KC3BZU/telegram-network-doctor?style=flat-square&color=555555" alt="MIT license"></a>
+</p>
+
+A Pi-hole makes the whole house faster and quieter, until a link in an email won't open, a
+shopping app shows a blank screen, or the smart TV can't sign in. Then someone has to work out
+whether the Pi-hole is the cause, which of a dozen domains the app touched was blocked, and
+whether allowing it is a good idea. That someone is usually the one person who set it up.
+
+Network Doctor is a small container that turns that into a chat. Anyone you allow can message
+the bot in Telegram, in their own words, and it:
+
+- **Finds out whether the network is the cause.** It reads Pi-hole's recent queries for their
+  device, checks which list blocks a domain, compares Pi-hole's DNS answer with an unfiltered
+  resolver, and tests whether the site itself is up.
+- **Answers plainly**: "Yes, the Pi-hole is blocking it, here's why" or "No, the site itself
+  is down", with what to do next.
+- **Proposes the fix, and waits for a tap.** When the Pi-hole is the cause and the domain is
+  needed, it sends an allowlist proposal with **Allow** / **Cancel** buttons. Nothing changes
+  until an allowed person taps Allow. Every change gets an **Undo** button.
+- **Optionally checks your self-hosted services**: "is Jellyfin down?" checks the app
+  directly, through your reverse proxy, and its container, and spots a stuck proxy.
+
+It uses Claude (the Anthropic API) to reason over a fixed set of read-only tools.
+
+<table>
+<tr>
+<td width="33%" valign="top"><img src="https://raw.githubusercontent.com/KC3BZU/telegram-network-doctor/main/docs/blocked.png" alt="Asking why a newsletter link won't open; the bot finds the blocked click-tracking domain and proposes an allowlist entry with Allow and Cancel buttons"></td>
+<td width="33%" valign="top"><img src="https://raw.githubusercontent.com/KC3BZU/telegram-network-doctor/main/docs/not-blocked.png" alt="Asking whether the network blocks a weather site; the bot finds the site itself is down"></td>
+<td width="33%" valign="top"><img src="https://raw.githubusercontent.com/KC3BZU/telegram-network-doctor/main/docs/services.png" alt="Asking whether Jellyfin is down; the bot finds a stuck reverse proxy, then a health alert for another service"></td>
+</tr>
+<tr>
+<td valign="top"><b>Blocked.</b> It finds the domain behind the problem, explains the trade-off,
+and proposes the fix for a tap.</td>
+<td valign="top"><b>Not the network.</b> It says so, with evidence, instead of anyone
+allowlisting things at random.</td>
+<td valign="top"><b>Home services.</b> Optional checks of your self-hosted apps, containers
+and other services' health.</td>
+</tr>
+</table>
+
+<sub>Mock-ups built from the bot's real message formats, with made-up devices, domains and
+numbers (<a href="https://github.com/KC3BZU/telegram-network-doctor/blob/main/docs/make_screenshots.py">docs/make_screenshots.py</a>).</sub>
+
+## What it can and can't do
+
+The bot's tools, all read-only except the last:
+
+| Tool | What it does |
+|---|---|
+| `recent_queries` | Recent (blocked) Pi-hole queries grouped by domain, for one device or all. |
+| `why_blocked` | Which allow/deny entries and blocklist lines match a domain, plus its last 24 h of queries. |
+| `dns_lookup` | The same name through Pi-hole, an optional unfiltered LAN resolver (your router), and a public resolver. |
+| `website_check` | Does a public site answer? Resolved through public DNS, so Pi-hole is bypassed. Public addresses only. |
+| `list_devices`, `pihole_status`, `list_allowlist` | Who is on the network, whether blocking is on, what's already allowed. |
+| `service_status` | *Optional.* The services you list in `services.yaml`, directly and through your reverse proxy (certificate checked), plus host load and memory. |
+| `container_status` | *Optional.* State, health, restarts, exit code and OOM kills of your containers, from a tiny helper container. |
+| `propose_allowlist_change` | Sends a proposal with Allow / Cancel buttons. **Changes nothing by itself.** |
+
+How it behaves:
+
+- **Only people you list can use it**, and only in private chats. Anyone else is ignored (their
+  Telegram ID is logged, so you can add them).
+- **Pi-hole changes need a person.** An applied change goes into Pi-hole with the comment
+  `network-doctor: <who>: <why>`, is written to `/data/audit.jsonl`, gets an Undo button, and
+  the other allowed users get an FYI. Set `ALLOWLIST_CHANGES=0` and the bot only names the
+  entry that would fix it.
+- **It can't restart, reconfigure or reach anything else.** It never gets the Docker socket,
+  checks only the service URLs in your `services.yaml`, and won't fetch private addresses with
+  `website_check`. It can't see your router's settings or the devices themselves.
+- **Cost is capped.** Each question's token use and estimated cost go to `/data/usage.jsonl`;
+  once the day's estimate passes `DAILY_BUDGET_USD` the bot says so and stops until midnight.
+  `/usage` shows today's spend.
+
+Chat commands: `/new` (fresh conversation), `/usage`, `/help`.
+
+> Network Doctor is a helper, not a security product. Language models make mistakes; it asks
+> before every change so a person stays in charge of what the Pi-hole lets through.
+
+## Requirements
+
+- **Pi-hole v6** (it uses the v6 REST API), reachable from the container.
+- An **Anthropic API key** ([console.anthropic.com](https://console.anthropic.com)). Set a spend
+  limit there too.
+- A **Telegram bot** from [@BotFather](https://t.me/BotFather). Give it the
+  [logo](https://raw.githubusercontent.com/KC3BZU/telegram-network-doctor/main/assets/networkdoctor-logo.png)
+  with BotFather's `/setuserpic` if you like.
+- Docker on amd64 or arm64 (a Raspberry Pi, a NAS or any small server).
+
+## Images and tags
+
+| Registry | Image |
+|---|---|
+| GitHub Container Registry | `ghcr.io/kc3bzu/telegram-network-doctor` |
+| Docker Hub | `kc3bzu/telegram-network-doctor` |
+
+Both carry the same multi-arch images; pulling a tag picks the right one for your machine.
+
+| Architecture | Available |
+|---|:---:|
+| x86-64 (`linux/amd64`) | ✅ |
+| arm64 (`linux/arm64`, e.g. Raspberry Pi 4/5, Apple silicon, many NAS boxes) | ✅ |
+
+| Tag | Description |
+|---|---|
+| `latest` | Newest release. |
+| `X.Y.Z`, `X.Y` | A specific release, or the newest patch of a minor version. Pin one of these if you'd rather update deliberately. |
+| `edge` | Built from the `main` branch on every commit. May break. |
+
+## Usage
+
+### 1. Get the credentials
+
+- **Telegram bot token**: message [@BotFather](https://t.me/BotFather), `/newbot`.
+- **Pi-hole password**: in Pi-hole, *Settings > Web interface / API > Configure app password*.
+  An app password is best: you can revoke it without changing your login. (Pi-hole without a
+  password: leave it empty.)
+- **Anthropic API key**: [console.anthropic.com](https://console.anthropic.com) > API keys.
+- **Who may use it**: Telegram numeric user IDs, from [@userinfobot](https://t.me/userinfobot).
+  Or start with `TELEGRAM_ALLOWED_USERS` empty, have each person message the bot, and read
+  their IDs from the log (`docker logs network-doctor | grep IGNORED`).
+
+### 2. Run it
+
+#### docker compose (recommended)
+
+Paste this into a new `compose.yaml`, or as a service in an existing stack (the one with your
+Pi-hole works well), and fill in the blanks:
+
+```yaml
+services:
+  network-doctor:
+    image: ghcr.io/kc3bzu/telegram-network-doctor:latest   # or kc3bzu/telegram-network-doctor:latest
+    container_name: network-doctor
+    restart: unless-stopped
+    environment:
+      - TZ=Etc/UTC                       # the daily budget resets at local midnight
+      - ANTHROPIC_API_KEY=
+      - TELEGRAM_BOT_TOKEN=
+      - TELEGRAM_ALLOWED_USERS=          # e.g. 123456789:Sam,987654321:Robin
+      - PIHOLE_URL=http://pihole         # Pi-hole's web address as this container sees it
+      - PIHOLE_PASSWORD=                 # an app password from Pi-hole's settings
+      # - LAN_DNS=192.168.1.1            # optional: your router, to compare unfiltered answers
+      # - ALLOWLIST_CHANGES=0            # only explain fixes, never offer to apply them
+    volumes:
+      - network-doctor-data:/data        # usage and audit logs
+      # - ./config:/config:ro            # optional: services.yaml, network.md
+    read_only: true                      # optional hardening; the app needs none of
+    tmpfs:                               # these privileges
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  network-doctor-data:
+```
+
+- **`PIHOLE_URL`**: `http://pihole` works when Pi-hole is a service called `pihole` on the
+  same Compose network. Pi-hole elsewhere on your LAN: `http://192.168.1.5` (its IP, plus
+  `:port` if its web server isn't on 80). Pi-hole on this Docker host with host networking:
+  `http://host.docker.internal` plus `extra_hosts: ["host.docker.internal:host-gateway"]`.
+  HTTPS with Pi-hole's self-signed certificate: add `PIHOLE_VERIFY_TLS=0`.
+- **DNS queries** go to the host in `PIHOLE_URL` on port 53, or to `PIHOLE_DNS` if set. If
+  lookups through Pi-hole time out, Pi-hole may only answer its local subnet: allow the
+  container's network under *Settings > DNS > Interface settings*.
+- **Secrets out of the compose file**: put them in an `.env` file and use `env_file: .env`, or
+  use `ANTHROPIC_API_KEY_FILE=/run/secrets/anthropic_api_key` style variables with Docker
+  secrets. See [Configuration](#configuration).
+
+Prefer files you can diff against updates? The repo has a commented
+[`docker-compose.yaml`](https://github.com/KC3BZU/telegram-network-doctor/blob/main/docker-compose.yaml)
+(including the optional container-status helper) and
+[`.env.example`](https://github.com/KC3BZU/telegram-network-doctor/blob/main/.env.example):
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/KC3BZU/telegram-network-doctor/main/docker-compose.yaml
+curl -fsSL -o .env https://raw.githubusercontent.com/KC3BZU/telegram-network-doctor/main/.env.example
+chmod 600 .env
+```
+
+#### docker cli
+
+```sh
+docker run -d \
+  --name=network-doctor \
+  --restart=unless-stopped \
+  -e TZ=Etc/UTC \
+  -e ANTHROPIC_API_KEY=... \
+  -e TELEGRAM_BOT_TOKEN=... \
+  -e TELEGRAM_ALLOWED_USERS=123456789:Sam \
+  -e PIHOLE_URL=http://192.168.1.5 \
+  -e PIHOLE_PASSWORD=... \
+  -v network-doctor-data:/data \
+  --read-only --tmpfs /tmp --cap-drop=ALL --security-opt=no-new-privileges \
+  ghcr.io/kc3bzu/telegram-network-doctor:latest
+```
+
+### 3. First run
+
+`docker logs -f network-doctor` shows the bot's name, the tools it offers, and whether the
+Pi-hole API answered (`Pi-hole API OK at ...`). Then message the bot "is the network blocking
+example.com?". While it works, one status message shows its plan and a line per check; the
+answer follows as a new message.
+
+The image has a Docker `HEALTHCHECK` (the Telegram loop is alive).
+
+## Optional extras
+
+### Tell it about your network
+
+A few plain sentences make answers much better: which DNS servers the router hands out, what
+devices are called, what is only reachable at home. Put them in `/config/network.md` (mount
+a folder at `/config`) or in `NETWORK_NOTES`. They go to the model with every question. See
+[`examples/network.md`](https://github.com/KC3BZU/telegram-network-doctor/blob/main/examples/network.md).
+
+### Check your self-hosted services
+
+List them in `/config/services.yaml` and the bot gains `service_status`:
+
+```yaml
+# proxy_ip: 192.168.1.5        # optional: connect to the reverse proxy here for every proxy_url
+services:
+  - name: jellyfin
+    what: Jellyfin media server
+    url: http://192.168.1.5:8096/health                 # the app itself
+    proxy_url: https://jellyfin.home.example.com/health # the address people use
+    containers: [jellyfin]
+```
+
+Each service can have `url` (checked directly), `proxy_url` (checked through your reverse
+proxy, certificate verified; redirects to a login page count as answering), `containers`, and
+`verify_tls: false` for self-signed certificates. When several proxied sites accept
+connections but never answer while the apps answer directly, the bot names a stuck reverse
+proxy outright. Full example:
+[`examples/services.yaml`](https://github.com/KC3BZU/telegram-network-doctor/blob/main/examples/services.yaml).
+
+### Container status
+
+The bot never gets the Docker socket. Instead, an optional helper container (`docker:cli`, no
+network, read-only socket) writes `docker ps` plus a few `docker inspect` fields (state, health,
+restarts, exit code, OOM kill; no environment variables, mounts or logs) to a shared volume
+every 30 s, and the bot reads that. The helper is in the repo's
+[`docker-compose.yaml`](https://github.com/KC3BZU/telegram-network-doctor/blob/main/docker-compose.yaml),
+commented out: uncomment it, the `status` volume and the bot's `status:/status:ro` mount.
+
+### Watch other services' health
+
+Some tools fail quietly by design. `HEALTH_WATCH=name:/path/to/health.json` (comma-separated)
+watches JSON health files like `{"ok": false, "problems": ["..."], "ts": 1767225600}` and
+sends **one** Telegram message when one stays unhealthy for `HEALTH_ALERT_MINUTES`, and one
+more when it recovers. A file whose `ts` stops updating for 15 minutes counts as not running.
+[plex-ratingguard](https://github.com/KC3BZU/plex-ratingguard) writes such a file; mount its
+data volume read-only and point `HEALTH_WATCH` at `health.json`.
+
+## Updating
+
+```sh
+docker compose pull network-doctor && docker compose up -d network-doctor
+docker image prune   # optional: remove the old image
+```
+
+With `docker run`: `docker pull` the image, then `docker rm -f network-doctor` and run the
+same command again. Logs live in `/data`, so nothing is lost. Changes are listed in
+[CHANGELOG.md](https://github.com/KC3BZU/telegram-network-doctor/blob/main/CHANGELOG.md) and on
+the [releases page](https://github.com/KC3BZU/telegram-network-doctor/releases).
+
+## Configuration
+
+Every setting is an environment variable. Credentials can also come from a file named by
+`NAME_FILE` (e.g. `PIHOLE_PASSWORD_FILE=/run/secrets/pihole_password`), or a Docker secret
+mounted at `/run/secrets/<name in lower case>`.
+
+| Credential | Required | |
+|---|---|---|
+| `ANTHROPIC_API_KEY` | yes | |
+| `TELEGRAM_BOT_TOKEN` | yes | From @BotFather. |
+| `PIHOLE_PASSWORD` | if Pi-hole has one | An app password is best. |
+
+| Setting | Default | |
+|---|---|---|
+| `TELEGRAM_ALLOWED_USERS` | | `id:Name,id:Name`. Everyone else is ignored and their ID logged. |
+| `PIHOLE_URL` | `http://pihole` | Pi-hole's web address; `/api` is added. |
+| `PIHOLE_VERIFY_TLS` | `1` | `0` for Pi-hole's self-signed HTTPS certificate. |
+| `PIHOLE_DNS` | `PIHOLE_URL`'s host | Where to send DNS queries for Pi-hole: `ip` or `ip:port`. |
+| `LAN_DNS` | | An unfiltered resolver to compare with, usually the router. Also used to name devices by reverse DNS. Empty = skip. |
+| `PUBLIC_DNS` | `1.1.1.1` | Public resolver for comparisons and `website_check`. |
+| `ALLOWLIST_CHANGES` | `1` | `0` = never propose Pi-hole changes; only name the fix. |
+| `NOTIFY_OTHERS` | `1` | Tell the other allowed users when someone applies or undoes a change. |
+| `MODEL` | `claude-sonnet-5-5` | `claude-opus-5-5` for the hardest puzzles, `claude-haiku-5-5` for the cheapest. |
+| `EFFORT` | `medium` | `low`, `medium` or `high`. |
+| `FALLBACKS` | `default` | Server-side model fallback when the model is overloaded. Empty = off. |
+| `DAILY_BUDGET_USD` | `1.00` | Estimated daily spend cap. |
+| `MAX_TOOL_ROUNDS` | `12` | Tool rounds per question before it must answer. |
+| `IDLE_RESET_MINUTES` | `30` | A chat forgets the conversation after this long. |
+| `CONTEXT_RESET_TOKENS` | `80000` | ...or once it grows past this. |
+| `NETWORK_NOTES` | | Plain-text notes about your network for the model. |
+| `NETWORK_NOTES_FILE` | `/config/network.md` | Same, from a file. Both are used if both exist. |
+| `SERVICES_FILE` | `/config/services.yaml` | Services for `service_status`. Missing = tool off. |
+| `STATUS_DIR` | `/status` | The container-status helper's volume. Not mounted = tool off. |
+| `HEALTH_WATCH` | | `name:/path/health.json,...` health files to watch. |
+| `HEALTH_ALERT_MINUTES` | `60` | How long unhealthy before the one message. |
+| `HEALTH_ALERT_USERS` | all allowed users | Telegram IDs that get health messages. |
+| `DATA_DIR` | `/data` | |
+| `TZ` | `Etc/UTC` | |
+
+Spend figures are estimates from token counts; the Anthropic Console has the real bill.
+
+## Privacy
+
+To diagnose, the bot sends the question, domain names, device names and IP addresses from
+Pi-hole's query log, and your network notes to the Anthropic API. Anthropic doesn't train on
+API data by default. Telegram sees the chat. Nothing else leaves your network, and the
+container opens no ports (it long-polls Telegram).
+
+## Building locally
+
+```sh
+git clone https://github.com/KC3BZU/telegram-network-doctor && cd telegram-network-doctor
+docker build -t network-doctor:local .
+pip install -r requirements.txt pytest && python -m pytest tests   # offline tests
+```
+
+Issues and pull requests are welcome.
+
+## License
+
+[MIT](https://github.com/KC3BZU/telegram-network-doctor/blob/main/LICENSE)
+
+The Network Doctor logo was generated with OpenAI image generation. Any copyright the project
+author holds in the logo is licensed under this repository's MIT License. See
+[assets/LOGO-PROVENANCE.md](https://github.com/KC3BZU/telegram-network-doctor/blob/main/assets/LOGO-PROVENANCE.md).

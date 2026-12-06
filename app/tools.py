@@ -1,0 +1,497 @@
+"""Network diagnostics: DNS lookups, Pi-hole v6 API reads, a public website check, and the
+two Pi-hole allowlist writes.
+
+The model never calls allowlist_add/allowlist_remove directly: bot.py only runs them after an
+allowed user taps Allow on a proposal.
+"""
+import ipaddress
+import json
+import os
+import re
+import socket
+import ssl
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+
+import dns.edns
+import dns.exception
+import dns.message
+import dns.query
+import dns.rcode
+import dns.rdatatype
+import dns.resolver
+import dns.reversename
+
+
+def _api_base(url):
+    url = (url or '').strip().rstrip('/')
+    if not url:
+        return ''
+    if '://' not in url:
+        url = 'http://' + url
+    return url if url.endswith('/api') else url + '/api'
+
+
+def _server(value, default_port=53):
+    """'192.0.2.1' or '192.0.2.1:5353' or '[2001:db8::1]:53' -> (ip, port); '' -> None.
+    A host name is resolved once, here."""
+    value = (value or '').strip()
+    if not value:
+        return None
+    host, port = value, default_port
+    m = re.match(r'^\[(.+)\](?::(\d+))?$', value)
+    if m:
+        host, port = m.group(1), int(m.group(2) or default_port)
+    elif value.count(':') == 1:
+        host, p = value.split(':')
+        port = int(p)
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        host = socket.getaddrinfo(host, None, proto=socket.IPPROTO_UDP)[0][4][0]
+    return host, port
+
+
+PIHOLE_API = _api_base(os.environ.get('PIHOLE_URL', 'http://pihole'))
+PIHOLE_VERIFY_TLS = os.environ.get('PIHOLE_VERIFY_TLS', '1').strip().lower() not in ('0', 'false', 'no', 'off')
+PUBLIC_DNS = os.environ.get('PUBLIC_DNS', '1.1.1.1')
+_pihole_dns_setting = os.environ.get('PIHOLE_DNS', '')
+_lan_dns_setting = os.environ.get('LAN_DNS', '')
+_resolved = {}
+
+
+def pihole_dns():
+    """Where to send DNS queries for Pi-hole: PIHOLE_DNS, else the host in PIHOLE_URL."""
+    if 'pihole' not in _resolved:
+        _resolved['pihole'] = _server(_pihole_dns_setting or urllib.parse.urlsplit(PIHOLE_API).hostname)
+    return _resolved['pihole']
+
+
+def lan_dns():
+    """An optional unfiltered resolver on the LAN (often the router): LAN_DNS."""
+    if 'lan' not in _resolved:
+        _resolved['lan'] = _server(_lan_dns_setting)
+    return _resolved['lan']
+
+
+DOMAIN = re.compile(r'^(?=.{1,253}$)[a-z0-9_](?:[a-z0-9_-]{0,62})(?:\.[a-z0-9_-]{1,63})*$')
+BLOCKED_STATUSES = {
+    'GRAVITY', 'REGEX', 'DENYLIST', 'GRAVITY_CNAME', 'REGEX_CNAME', 'DENYLIST_CNAME',
+    'EXTERNAL_BLOCKED_IP', 'EXTERNAL_BLOCKED_NULL', 'EXTERNAL_BLOCKED_NXRA',
+    'EXTERNAL_BLOCKED_EDE15', 'SPECIAL_DOMAIN',
+}
+
+
+class ToolError(Exception):
+    """A problem the model should see as the tool's error result."""
+
+
+# ---------------------------------------------------------------- helpers
+
+def clean_domain(value, wild=False):
+    d = str(value).strip().lower().rstrip('.')
+    for prefix in ('https://', 'http://'):
+        if d.startswith(prefix):
+            d = d[len(prefix):].split('/', 1)[0].split(':', 1)[0]
+    if d.startswith('*.'):
+        d, wild = d[2:], True
+    if not DOMAIN.match(d):
+        raise ToolError(f'not a domain name: {value!r}')
+    if wild and '.' not in d:
+        raise ToolError(f'refusing a wildcard on a whole top-level domain: {d!r}')
+    return d
+
+
+def wild_regex(domain):
+    """Pi-hole's own wildcard form (same as `pihole allow --wild`)."""
+    return r'(\.|^)' + re.escape(domain).replace(r'\-', '-') + '$'
+
+
+def stamp(t):
+    if not t:
+        return 'never'
+    return time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(float(t)))
+
+
+# ---------------------------------------------------------------- Pi-hole API
+
+class PiHole:
+    """Pi-hole v6 REST API client. Logs in with PIHOLE_PASSWORD (an app password works) when
+    one is set, keeps the session, and logs in again when it expires."""
+
+    def __init__(self, base, password=None, verify_tls=True):
+        self.base, self.password = base, password
+        self.sid, self.lock = None, threading.Lock()
+        self.ctx = None
+        if base.startswith('https://') and not verify_tls:
+            self.ctx = ssl.create_default_context()
+            self.ctx.check_hostname = False
+            self.ctx.verify_mode = ssl.CERT_NONE
+
+    def _raw(self, method, path, body=None, params=None, sid=None):
+        url = self.base + path
+        if params:
+            url += '?' + urllib.parse.urlencode(params)
+        data = json.dumps(body).encode() if body is not None else None
+        headers = {'Accept': 'application/json', 'Content-Type': 'application/json'}
+        if sid:
+            headers['X-FTL-SID'] = sid
+        req = urllib.request.Request(url, data=data, method=method, headers=headers)
+        with urllib.request.urlopen(req, timeout=45, context=self.ctx) as r:
+            raw = r.read()
+        return json.loads(raw) if raw else {}
+
+    def login(self):
+        try:
+            r = self._raw('POST', '/auth', body={'password': self.password or ''})
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                raise ToolError('Pi-hole rejected PIHOLE_PASSWORD (use the web password or an app '
+                                'password from Settings > Web interface / API)') from None
+            raise ToolError(f'Pi-hole login: HTTP {e.code}') from None
+        except (urllib.error.URLError, OSError) as e:
+            raise ToolError(f'Pi-hole API unreachable at {self.base} ({e})') from None
+        s = r.get('session') or {}
+        if not s.get('valid'):
+            raise ToolError(f'Pi-hole login failed: {s.get("message") or "invalid session"}')
+        self.sid = s.get('sid')  # None when Pi-hole has no password set
+
+    def call(self, method, path, body=None, params=None):
+        for attempt in (1, 2):
+            with self.lock:
+                if self.password and not self.sid:
+                    self.login()
+                sid = self.sid
+            try:
+                return self._raw(method, path, body, params, sid)
+            except urllib.error.HTTPError as e:
+                if e.code == 401 and attempt == 1:
+                    with self.lock:
+                        if not self.password:
+                            raise ToolError('Pi-hole asks for a password: set PIHOLE_PASSWORD '
+                                            '(an app password is best)') from None
+                        self.sid = None
+                    continue
+                detail = e.read()[:300].decode(errors='replace')
+                raise ToolError(f'Pi-hole API {method} {path}: HTTP {e.code} {detail}') from None
+            except (urllib.error.URLError, OSError) as e:
+                raise ToolError(f'Pi-hole API unreachable ({e}); Pi-hole may be down') from None
+        raise ToolError('Pi-hole session could not be renewed')
+
+
+_client = None
+
+
+def configure(password=None):
+    global _client
+    _client = PiHole(PIHOLE_API, password, PIHOLE_VERIFY_TLS)
+
+
+def pihole(method, path, body=None, params=None):
+    if _client is None:
+        configure()
+    return _client.call(method, path, body, params)
+
+
+# ---------------------------------------------------------------- DNS
+
+def _ask(server, name, rtype):
+    if not server:
+        return {'result': 'not configured'}
+    ip, port = server
+    label = ip if port == 53 else f'{ip}:{port}'
+    q = dns.message.make_query(name, rtype, use_edns=0)
+    t0 = time.monotonic()
+    try:
+        resp = dns.query.udp(q, ip, port=port, timeout=4)
+    except dns.exception.Timeout:
+        return {'server': label, 'result': 'TIMEOUT (no answer in 4 s)'}
+    except OSError as e:
+        return {'server': label, 'result': f'ERROR {e}'}
+    ms = round((time.monotonic() - t0) * 1000)
+    out = {'server': label, 'rcode': dns.rcode.to_text(resp.rcode()), 'ms': ms, 'answers': []}
+    for rrset in resp.answer:
+        for rd in rrset:
+            out['answers'].append(f'{rrset.name} {dns.rdatatype.to_text(rrset.rdtype)} {rd.to_text()}')
+    try:
+        ede = [f'EDE {o.code}: {o.text or ""}'.strip() for o in resp.extended_errors()]
+    except AttributeError:
+        ede = []
+    if ede:
+        out['extended_errors'] = ede
+    blocked_ips = {'0.0.0.0', '::'}
+    if any(a.split()[-1] in blocked_ips for a in out['answers']) or any('EDE 15' in e for e in ede):
+        out['looks_blocked'] = True
+    return out
+
+
+def dns_lookup(name, record_type='A'):
+    name = clean_domain(name)
+    rtype = str(record_type or 'A').upper()
+    if rtype not in ('A', 'AAAA', 'CNAME', 'HTTPS', 'TXT', 'MX', 'NS'):
+        raise ToolError(f'unsupported record type {rtype}')
+    out = {'name': name, 'type': rtype, 'pihole': _ask(pihole_dns(), name, rtype)}
+    if lan_dns():
+        out['lan resolver (unfiltered)'] = _ask(lan_dns(), name, rtype)
+    out['public resolver (unfiltered)'] = _ask(_server(PUBLIC_DNS), name, rtype)
+    return out
+
+
+# ---------------------------------------------------------------- Pi-hole reads
+
+def pihole_status():
+    blocking = pihole('GET', '/dns/blocking')
+    s = pihole('GET', '/stats/summary')
+    q, g = s.get('queries', {}), s.get('gravity', {})
+    return {
+        'blocking': blocking.get('blocking'), 'blocking_timer': blocking.get('timer'),
+        'queries_today': q.get('total'), 'blocked_today': q.get('blocked'),
+        'percent_blocked': round(q.get('percent_blocked') or 0, 1),
+        'domains_on_blocklists': g.get('domains_being_blocked'),
+        'blocklists_last_updated': stamp(g.get('last_update')),
+        'active_clients': s.get('clients', {}).get('active'),
+    }
+
+
+def why_blocked(domain):
+    """Which allow/deny entries and blocklists match DOMAIN, and its recent queries."""
+    d = clean_domain(domain)
+    res = pihole('GET', '/search/' + urllib.parse.quote(d, safe=''),
+                 params={'partial': 'false', 'N': 20}).get('search', {})
+    entries = [{'list': f"{e.get('type')}/{e.get('kind')}", 'entry': e.get('domain'),
+                'enabled': e.get('enabled'), 'comment': e.get('comment')}
+               for e in res.get('domains', [])]
+    lists = [{'list': g.get('type'), 'entry': g.get('domain'), 'adlist': g.get('address'),
+              'adlist_comment': g.get('comment'), 'enabled': g.get('enabled')}
+             for g in res.get('gravity', [])]
+    recent = pihole('GET', '/queries', params={'domain': d, 'length': 15,
+                                               'from': int(time.time()) - 86400})
+    return {
+        'domain': d,
+        'allow_or_deny_entries_matching': entries,
+        'blocklist_entries_matching': lists,
+        'queries_last_24h_newest_first': [_q(x) for x in recent.get('queries', [])],
+        'note': 'Regex entries only show here if they match this exact name. '
+                'A CNAME target can also be what is blocked (status *_CNAME).',
+    }
+
+
+_names = {}
+
+
+def device_name(ip):
+    """Host name for a private IP by reverse DNS, cached 10 min. Asks LAN_DNS (the router
+    usually knows its DHCP clients' names) if set, else Pi-hole."""
+    if not ip:
+        return None
+    hit = _names.get(ip)
+    if hit and time.time() - hit[1] < 600:
+        return hit[0]
+    name = None
+    try:
+        server = lan_dns() or pihole_dns()
+        if server and ipaddress.ip_address(ip).is_private:
+            q = dns.message.make_query(dns.reversename.from_address(ip), 'PTR')
+            r = dns.query.udp(q, server[0], port=server[1], timeout=1.5)
+            for rrset in r.answer:
+                for rd in rrset:
+                    name = rd.to_text().rstrip('.')
+    except Exception:
+        pass
+    _names[ip] = (name, time.time())
+    return name
+
+
+def _q(x):
+    c = x.get('client') or {}
+    return {'time': stamp(x.get('time')), 'client': c.get('name') or device_name(c.get('ip')) or c.get('ip'),
+            'client_ip': c.get('ip'), 'domain': x.get('domain'), 'type': x.get('type'),
+            'status': x.get('status'), 'blocked': x.get('status') in BLOCKED_STATUSES,
+            'cname': x.get('cname'), 'reply': (x.get('reply') or {}).get('type')}
+
+
+def recent_queries(minutes=15, client=None, domain_contains=None, only_blocked=True, limit=60):
+    minutes = max(1, min(int(minutes or 15), 24 * 60))
+    limit = max(1, min(int(limit or 60), 150))
+    params = {'from': int(time.time()) - minutes * 60, 'length': 1000}
+    by_name = None
+    if client:
+        client = str(client).strip()
+        try:
+            ipaddress.ip_address(client)
+            params['client_ip'] = client
+        except ValueError:
+            by_name = client.lower()  # names may come from reverse DNS, so filter here
+            params['length'] = 5000
+    if domain_contains:
+        params['domain'] = '*' + clean_domain(domain_contains) + '*'
+    rows = [_q(x) for x in pihole('GET', '/queries', params=params).get('queries', [])]
+    if by_name:
+        rows = [r for r in rows if by_name in (r['client'] or '').lower()]
+    if only_blocked:
+        rows = [r for r in rows if r['blocked']]
+    return {'window_minutes': minutes, 'filter_client': client, 'only_blocked': bool(only_blocked),
+            'matching_queries': len(rows), 'domains': group_queries(rows, limit)}
+
+
+def group_queries(rows, limit=60):
+    """Group by domain + status so one chatty app doesn't drown everything else."""
+    groups = {}
+    for r in rows:
+        k = (r['domain'], r['status'])
+        g = groups.setdefault(k, {'domain': r['domain'], 'status': r['status'], 'count': 0,
+                                  'clients': set(), 'last_seen': r['time'], 'cname': r['cname']})
+        g['count'] += 1
+        g['clients'].add(r['client'])
+        g['last_seen'] = max(g['last_seen'], r['time'])
+    out = sorted(groups.values(), key=lambda g: g['last_seen'], reverse=True)[:limit]
+    for g in out:
+        g['clients'] = sorted(c for c in g['clients'] if c)
+    return out
+
+
+def list_devices():
+    devs = pihole('GET', '/network/devices', params={'max_devices': 60, 'max_addresses': 3})
+    devices = devs.get('devices', [])
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(device_name, [i.get('ip') for d in devices for i in (d.get('ips') or [])]))
+    out = []
+    for d in devices:
+        ips = d.get('ips') or []
+        names = sorted({i.get('name') or device_name(i.get('ip')) for i in ips} - {None})
+        out.append({'names': names, 'ips': [i.get('ip') for i in ips], 'vendor': d.get('macVendor'),
+                    'last_query': stamp(d.get('lastQuery')), 'queries': d.get('numQueries'),
+                    '_t': d.get('lastQuery') or 0})
+    out.sort(key=lambda d: d['_t'], reverse=True)
+    for d in out:
+        del d['_t']
+    return {'devices': [d for d in out if d['queries']][:50]}
+
+
+def list_allowlist():
+    out = []
+    for e in pihole('GET', '/domains/allow').get('domains', []):
+        out.append({'kind': e.get('kind'), 'entry': e.get('domain'), 'enabled': e.get('enabled'),
+                    'comment': e.get('comment'), 'added': stamp(e.get('date_added'))})
+    return {'allowlist': out}
+
+
+def find_allow_entry(domain, wild):
+    kind = 'regex' if wild else 'exact'
+    entry = wild_regex(domain) if wild else domain
+    for e in pihole('GET', '/domains/allow/' + kind).get('domains', []):
+        if e.get('domain') == entry:
+            return e
+    return None
+
+
+# ---------------------------------------------------------------- website check
+
+def _public_ip(host):
+    r = dns.resolver.Resolver(configure=False)
+    ip, port = _server(PUBLIC_DNS)
+    r.nameservers, r.port, r.lifetime = [ip], port, 5
+    try:
+        ans = r.resolve(host, 'A')
+    except Exception as e:  # NXDOMAIN, NoAnswer, timeout
+        raise ToolError(f'public DNS could not resolve {host}: {type(e).__name__}') from None
+    ips = [a.to_text() for a in ans]
+    good = [ip for ip in ips if ipaddress.ip_address(ip).is_global]
+    if not good:
+        raise ToolError(f'{host} resolves to non-public addresses {ips}; not testing LAN hosts')
+    return good[0]
+
+
+def http_check(url):
+    """Fetch URL's first response, resolving through public DNS (so Pi-hole is bypassed).
+    Shows whether the site itself answers. Public addresses only."""
+    if '://' not in url:
+        url = 'https://' + url
+    u = urllib.parse.urlsplit(url)
+    if u.scheme not in ('http', 'https') or not u.hostname:
+        raise ToolError('only http(s) URLs')
+    try:
+        ipaddress.ip_address(u.hostname)
+        raise ToolError('give a host name, not an IP address')
+    except ValueError:
+        pass
+    host = clean_domain(u.hostname)
+    port = u.port or (443 if u.scheme == 'https' else 80)
+    if port not in (80, 443, 8080, 8443):
+        raise ToolError('only ports 80, 443, 8080, 8443')
+    path = (u.path or '/') + (('?' + u.query) if u.query else '')
+    out = {'url': f'{u.scheme}://{host}:{port}{path}'}
+    t0 = time.monotonic()
+    ip = _public_ip(host)
+    out['ip_from_public_dns'] = ip
+    t1 = time.monotonic()
+    try:
+        sock = socket.create_connection((ip, port), timeout=8)
+    except OSError as e:
+        out['result'] = f'TCP connect failed: {e}'
+        return out
+    t2 = time.monotonic()
+    try:
+        if u.scheme == 'https':
+            ctx = ssl.create_default_context()
+            try:
+                sock = ctx.wrap_socket(sock, server_hostname=host)
+            except ssl.SSLCertVerificationError as e:
+                out['result'] = f'TLS certificate problem: {e.verify_message}'
+                return out
+            except (ssl.SSLError, OSError) as e:
+                out['result'] = f'TLS handshake failed: {e}'
+                return out
+            out['tls'] = sock.version()
+        sock.settimeout(10)
+        sock.sendall((f'GET {path} HTTP/1.1\r\nHost: {host}\r\n'
+                      'User-Agent: Mozilla/5.0 telegram-network-doctor\r\n'
+                      'Accept: */*\r\nConnection: close\r\n\r\n').encode())
+        buf = b''
+        while b'\r\n\r\n' not in buf and len(buf) < 32768:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        t4 = time.monotonic()
+    except OSError as e:
+        out['result'] = f'no HTTP response: {e}'
+        return out
+    finally:
+        sock.close()
+    head = buf.split(b'\r\n\r\n', 1)[0].decode('latin-1').split('\r\n')
+    out['status_line'] = head[0] if head and head[0] else '(empty response)'
+    hdrs = {}
+    for line in head[1:]:
+        k, _, v = line.partition(':')
+        hdrs[k.strip().lower()] = v.strip()
+    for k in ('location', 'server', 'cf-ray', 'content-type'):
+        if k in hdrs:
+            out[k] = hdrs[k][:200]
+    out['ms'] = {'dns': round((t1 - t0) * 1000), 'connect': round((t2 - t1) * 1000),
+                 'first_response': round((t4 - t2) * 1000)}
+    return out
+
+
+# ---------------------------------------------------------------- writes (only after a tap)
+
+def allowlist_add(domain, wild, comment):
+    kind = 'regex' if wild else 'exact'
+    entry = wild_regex(domain) if wild else domain
+    r = pihole('POST', '/domains/allow/' + kind,
+               body={'domain': entry, 'comment': comment, 'groups': [0], 'enabled': True})
+    errs = (r.get('processed') or {}).get('errors') or []
+    if errs:
+        raise ToolError(f'Pi-hole refused: {errs}')
+    return entry
+
+
+def allowlist_remove(domain, wild):
+    kind = 'regex' if wild else 'exact'
+    entry = wild_regex(domain) if wild else domain
+    pihole('DELETE', f'/domains/allow/{kind}/' + urllib.parse.quote(entry, safe=''))
+    return entry
