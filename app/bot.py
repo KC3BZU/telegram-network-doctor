@@ -14,6 +14,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import sys
 import threading
 import time
@@ -477,6 +478,7 @@ def active_tools(lan_dns, services_on, containers_on, allow_changes):
 class Conversation:
     def __init__(self):
         self.messages, self.notes = [], []
+        self.chat_id = self.uid = None
         self.last, self.context_tokens = 0.0, 0
         self.lock = threading.Lock()
 
@@ -608,6 +610,11 @@ class Bot:
             return f'tool failed: {type(e).__name__}: {e}', True
 
     # ---- proposals
+    # A proposal is bound to the person it was made for: their user id, their private chat and the
+    # message with the buttons. It keeps the entry's full state before and after the change, so
+    # Allow and Undo first check that Pi-hole still looks as expected, and Undo restores exactly.
+    # Once Pi-hole has taken a change, the outcome is saved before anything else; the audit line
+    # and the Telegram edit are delivered after that and again on a repeated tap if they failed.
 
     def propose(self, conv, who, a):
         action = a['action']
@@ -623,107 +630,181 @@ class Bot:
             return f'Already on the allowlist ({existing.get("kind")}, comment: {existing.get("comment")}). Nothing to propose.'
         if action == 'remove' and not existing:
             return 'No such allow entry (check exact vs wildcard with list_allowlist).'
+        names = tools.group_names()
+        groups = lambda ids: ', '.join(f'{names.get(g) or "group"} (#{g})' for g in ids) or 'no groups'
         scope = f'{domain} and all its subdomains' if wild else f'{domain} (this exact name only)'
+        before = tools.restorable(existing)
+        if action == 'add':
+            comment = re.sub(r'[^a-zA-Z0-9_#:/.,\- ]', ' ', f'network-doctor: {who}: {reason}')[:200]
+            after = {'comment': comment, 'groups': [0], 'enabled': True}
+            effect = (f'Applies to devices in the Pi-hole group {groups([0])}. On most setups that is '
+                      'every device; a device you moved out of that group is not affected.')
+        else:
+            after = None
+            effect = (f'Current entry: groups {groups(before["groups"])}, '
+                      f'{"enabled" if before["enabled"] else "disabled"}'
+                      + (f', comment "{before["comment"]}"' if before['comment'] else '') + '.\n'
+                      + ('Removing it lets Pi-hole block it again for devices in those groups if a '
+                         'blocklist lists it.' if before['enabled'] else
+                         'It is disabled, so removing it does not change what is blocked.'))
         verb = 'Allow' if action == 'add' else 'Remove from allowlist'
+        pid = secrets.token_urlsafe(8)  # opaque: callback_data can't be guessed or enumerated
         with self.plock:
             self.next_id += 1
-            pid = str(self.next_id)
-            p = {'id': pid, 'action': action, 'domain': domain, 'wild': wild, 'reason': reason,
-                 'proposed_for': who, 'created': time.time(), 'state': 'pending',
-                 'conv': conv, 'old_comment': (existing or {}).get('comment')}
-            self.proposals[pid] = p
-        text = (f'Proposed change #{pid}\n{verb}: {scope}\nWhy: {reason}\n\n'
-                + ('This unblocks it for every device in the house.' if action == 'add'
-                   else 'Pi-hole will block it again if it is on the blocklist.'))
+            num = self.next_id          # short number for people
+        text = f'Proposed change #{num}\n{verb}: {scope}\nWhy: {reason}\n\n{effect}'
         buttons = [[{'text': '✅ ' + ('Allow' if action == 'add' else 'Remove'), 'callback_data': f'ok:{pid}'},
                     {'text': '✖️ Cancel', 'callback_data': f'no:{pid}'}]]
-        p['chat_id'] = conv.chat_id
-        p['text'] = text
         msg = self.tg.send(conv.chat_id, text, buttons)
-        p['message_id'] = msg['message_id']
-        return (f'Proposal #{pid} is now shown to {who} with Allow / Cancel buttons. Nothing has '
+        with self.plock:
+            self.proposals[pid] = {
+                'id': pid, 'num': num, 'action': action, 'domain': domain, 'wild': wild,
+                'entry': tools.wild_regex(domain) if wild else domain, 'reason': reason,
+                'proposed_for': who, 'approver': conv.uid, 'chat_id': conv.chat_id,
+                'message_id': msg['message_id'], 'created': time.time(), 'state': 'pending',
+                'conv': conv, 'text': text, 'before': before, 'after': after}
+        return (f'Proposal #{num} is now shown to {who} with Allow / Cancel buttons. Nothing has '
                 'changed yet. In your reply, tell them to tap Allow if they want it; you will be told '
                 'the outcome in a later message.')
 
-    def apply(self, p, who):
-        domain, wild = p['domain'], p['wild']
-        if p['action'] == 'add':
-            comment = re.sub(r'[^a-zA-Z0-9_#:/.,\- ]', ' ', f'network-doctor: {who}: {p["reason"]}')[:200]
-            entry = tools.allowlist_add(domain, wild, comment)
-        else:
-            entry = tools.allowlist_remove(domain, wild)
-        audit(user=who, action=p['action'], domain=domain, wildcard=wild, entry=entry,
-              reason=p['reason'], proposal=p['id'])
-        return entry
+    def change(self, p, src, dst):
+        """Move the entry from src to dst (tools.restorable form, None = no entry). Returns (result,
+        error): 'done'; 'stale' (Pi-hole no longer matches src, so someone changed it: don't
+        overwrite); 'failed' (confirmed unchanged); 'unknown' (the write failed and a re-read
+        can't tell whether it took)."""
+        d, w = p['domain'], p['wild']
+        try:
+            if tools.restorable(tools.find_allow_entry(d, w)) != src:
+                return 'stale', None
+        except Exception as e:
+            return 'failed', e
+        try:
+            if dst is None:
+                tools.allowlist_remove(d, w)
+            else:
+                tools.allowlist_add(d, w, dst['comment'], dst['groups'], dst['enabled'])
+            return 'done', None
+        except Exception as e:
+            err = e
+            log.warning('Pi-hole write for #%s failed (%s); re-reading the entry', p['num'], e)
+        try:
+            cur = tools.restorable(tools.find_allow_entry(d, w))
+        except Exception as e:
+            log.error('Pi-hole re-read for #%s failed too: %s', p['num'], e)
+            return 'unknown', err
+        return ('done' if cur == dst else 'failed' if cur == src else 'unknown'), err
 
-    def undo(self, p, who):
-        domain, wild = p['domain'], p['wild']
-        if p['action'] == 'add':
-            entry = tools.allowlist_remove(domain, wild)
-            action = 'undo-add (removed)'
-        else:
-            entry = tools.allowlist_add(domain, wild, p.get('old_comment') or f'network-doctor: {who}: restored')
-            action = 'undo-remove (re-added)'
-        audit(user=who, action=action, domain=domain, wildcard=wild, entry=entry, proposal=p['id'])
+    def settle(self, p, state, outcome, buttons=None, note=None, rec=None):
+        """Save a final outcome, then deliver it. Delivery failures never touch the state."""
+        with self.plock:
+            p.update(state=state, outcome=outcome, buttons=buttons or [], audit_rec=rec)
+        if note:
+            p['conv'].notes.append(note)
+        self.deliver(p)
+
+    def deliver(self, p):
+        """Write the outcome's audit line (if not yet written) and show the outcome on the proposal
+        message. Safe to repeat; a repeated tap calls it again."""
+        with self.plock:
+            rec, p['audit_rec'] = p.get('audit_rec'), None
+        if rec:
+            try:
+                audit(**rec)
+            except Exception:
+                log.critical('AUDIT WRITE FAILED for proposal #%s (will retry on the next tap): %s',
+                             p['num'], json.dumps(rec, default=str), exc_info=True)
+                with self.plock:
+                    p['audit_rec'] = p.get('audit_rec') or rec
+        try:
+            self.tg.edit(p['chat_id'], p['message_id'], p['text'] + '\n\n' + p['outcome'], p['buttons'])
+        except Exception:
+            log.exception('showing the outcome of proposal #%s failed', p['num'])
 
     def on_callback(self, cq):
         uid = cq['from']['id']
         who = USERS.get(uid)
-        answer = lambda t: self.tg.call('answerCallbackQuery', callback_query_id=cq['id'], text=t)
+
+        def answer(t):
+            try:
+                self.tg.call('answerCallbackQuery', callback_query_id=cq['id'], text=t)
+            except Exception as e:
+                log.warning('answerCallbackQuery failed: %s', e)
         if not who:
             return answer('Not allowed.')
         kind, _, pid = (cq.get('data') or '').partition(':')
+        msg = cq.get('message') or {}
+        when = datetime.datetime.now().strftime('%H:%M')
         with self.plock:
             p = self.proposals.get(pid)
-            if not p:
-                return answer('That proposal has expired (the bot restarted). Ask again.')
-            if kind in ('ok', 'no') and p['state'] != 'pending':
-                return answer(f'Already {p["state"]}.')
-            if kind == 'ok' and time.time() - p['created'] > PROPOSAL_TTL:
-                p['state'] = 'expired'
-                self.tg.edit(p['chat_id'], p['message_id'], p['text'] + '\n\n⌛ Expired. Ask again.')
-                return answer('Expired.')
-            if kind == 'undo' and p['state'] != 'applied':
-                return answer('Nothing to undo.')
-            p['state'] = {'ok': 'applying', 'no': 'cancelled', 'undo': 'undoing'}.get(kind, p['state'])
-        when = datetime.datetime.now().strftime('%H:%M')
-        conv = p['conv']
+            if not p or kind not in ('ok', 'no', 'undo'):
+                return answer('That proposal has expired (the bot restarted, or it is over a week old). Ask again.')
+            if (uid, (msg.get('chat') or {}).get('id'), msg.get('message_id')) != \
+                    (p['approver'], p['chat_id'], p['message_id']):
+                log.warning('refused %s on proposal #%s from user %s (chat %s, message %s)', kind,
+                            p['num'], uid, (msg.get('chat') or {}).get('id'), msg.get('message_id'))
+                return answer('Not yours.')
+            st = p['state']
+            if st in ('applying', 'undoing'):
+                return answer('Still working on it.')
+            expired = kind == 'ok' and st == 'pending' and time.time() - p['created'] > PROPOSAL_TTL
+            repeat = not expired and ((kind in ('ok', 'no') and st != 'pending') or (kind == 'undo' and st != 'applied'))
+            if not (expired or repeat):
+                p['state'] = {'ok': 'applying', 'no': 'cancelled', 'undo': 'undoing'}[kind]
+        if repeat:  # duplicate delivery or a second tap: report the saved outcome, change nothing
+            if p.get('outcome'):
+                self.deliver(p)
+            return answer(f'Already {st}.' if kind != 'undo' or st != 'pending' else 'Nothing to undo.')
+        if expired:
+            self.settle(p, 'expired', '⌛ Expired. Ask again.')
+            return answer('Expired.')
+        num, conv = p['num'], p['conv']
         if kind == 'no':
-            self.tg.edit(p['chat_id'], p['message_id'], p['text'] + f'\n\n✖️ Cancelled by {who} at {when}.')
-            conv.notes.append(f'(Proposal #{pid} was cancelled by {who}.)')
+            self.settle(p, 'cancelled', f'✖️ Cancelled by {who} at {when}.',
+                        note=f'(Proposal #{num} was cancelled by {who}.)')
             return answer('Cancelled.')
-        try:
-            if kind == 'ok':
-                self.apply(p, who)
-                p['state'] = 'applied'
-                self.tg.edit(p['chat_id'], p['message_id'],
-                             p['text'] + f'\n\n✅ Done, approved by {who} at {when}. Give devices a minute '
-                             '(or toggle Wi-Fi) to pick it up.',
-                             [[{'text': '↩️ Undo', 'callback_data': f'undo:{pid}'}]])
-                conv.notes.append(f'(Proposal #{pid} was approved by {who} and applied.)')
-                self.fyi(uid, f'FYI: {who} approved a Pi-hole change. '
-                         f'{"Allowed" if p["action"] == "add" else "Removed from allowlist"}: '
-                         f'{p["domain"]}{" and subdomains" if p["wild"] else ""}. Why: {p["reason"]}')
-                return answer('Done.')
-            if kind == 'undo':
-                self.undo(p, who)
-                p['state'] = 'undone'
-                self.tg.edit(p['chat_id'], p['message_id'], p['text'] + f'\n\n↩️ Undone by {who} at {when}.')
-                conv.notes.append(f'(Proposal #{pid} was applied and then undone by {who}.)')
-                self.fyi(uid, f'FYI: {who} undid Pi-hole change #{pid} ({p["domain"]}).')
-                return answer('Undone.')
-        except Exception as e:
-            log.exception('apply failed')
-            p['state'] = 'pending' if kind == 'ok' else 'applied'
-            return answer(f'Failed: {str(e)[:150]}')
-        return answer('?')
+        fwd = kind == 'ok'
+        src, dst = (p['before'], p['after']) if fwd else (p['after'], p['before'])
+        res, err = self.change(p, src, dst)
+        rec = {'user': who, 'domain': p['domain'], 'wildcard': p['wild'], 'entry': p['entry'],
+               'proposal': num, 'before': src, 'after': dst}
+        if fwd:
+            rec.update(action=p['action'], reason=p['reason'])
+        else:
+            rec['action'] = 'undo-add (removed)' if p['action'] == 'add' else 'undo-remove (restored)'
+        if res == 'failed':
+            with self.plock:
+                p['state'] = 'pending' if fwd else 'applied'
+            return answer(f'Failed, nothing changed: {str(err)[:120]}. Tap again to retry.')
+        if res == 'stale':
+            self.settle(p, 'stale', f'⚠️ Not {"applied" if fwd else "undone"} ({when}): this entry changed '
+                        'in Pi-hole since ' + ('it was proposed' if fwd else 'the change') +
+                        '. Nothing was overwritten. Ask again.',
+                        note=f'(Proposal #{num} was not {"applied" if fwd else "undone"}: the Pi-hole entry had changed.)')
+            return answer('Pi-hole changed since. Ask again.')
+        if res == 'unknown':
+            self.settle(p, 'unknown', f'⚠️ Pi-hole did not confirm the change ({str(err)[:100]}). Check the '
+                        'allowlist (ask me) before trying again.', rec={**rec, 'result': 'unknown'},
+                        note=f'(Proposal #{num}: the Pi-hole write failed and its outcome is unknown.)')
+            return answer('Outcome unknown, see the message.')
+        if fwd:
+            self.settle(p, 'applied', f'✅ Done, approved by {who} at {when}. Give devices a minute '
+                        '(or toggle Wi-Fi) to pick it up.', [[{'text': '↩️ Undo', 'callback_data': f'undo:{pid}'}]],
+                        note=f'(Proposal #{num} was approved by {who} and applied.)', rec=rec)
+            self.fyi(uid, f'FYI: {who} approved a Pi-hole change. '
+                     f'{"Allowed" if p["action"] == "add" else "Removed from allowlist"}: '
+                     f'{p["domain"]}{" and subdomains" if p["wild"] else ""}. Why: {p["reason"]}')
+            return answer('Done.')
+        self.settle(p, 'undone', f'↩️ Undone by {who} at {when}.', rec=rec,
+                    note=f'(Proposal #{num} was applied and then undone by {who}.)')
+        self.fyi(uid, f'FYI: {who} undid Pi-hole change #{num} ({p["domain"]}).')
+        return answer('Undone.')
 
     def fyi(self, except_uid, text):
         for uid in USERS:
             if uid != except_uid and NOTIFY_OTHERS:
                 try:
                     self.tg.send(uid, text)
-                except RuntimeError as e:
+                except Exception as e:
                     log.warning('fyi to %s failed: %s', uid, e)
 
     # ---- health watch: one message when a watched service stays unhealthy, one on recovery
@@ -767,7 +848,7 @@ class Bot:
             return self.tg.send(chat_id, f'Today: about ${DAILY_BUDGET - left:.2f} of the '
                                          f'${DAILY_BUDGET:.2f} daily cap ({MODEL}, effort {EFFORT}).')
         conv = self.convs.setdefault(chat_id, Conversation())
-        conv.chat_id = chat_id
+        conv.chat_id, conv.uid = chat_id, uid
         if text == '/new':
             with conv.lock:
                 conv.messages, conv.context_tokens, conv.notes = [], 0, []
