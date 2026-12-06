@@ -324,6 +324,7 @@ mounted at `/run/secrets/<name in lower case>`.
 | `HEALTH_ALERT_MINUTES` | `60` | How long unhealthy before the one message. |
 | `HEALTH_ALERT_USERS` | all allowed users | Telegram IDs that get health messages. |
 | `DATA_DIR` | `/data` | |
+| `LOG_LEVEL` | `INFO` | `DEBUG` adds message content to the log (see [Privacy](#privacy)). |
 | `TZ` | `Etc/UTC` | |
 
 Plain `http://` for `PIHOLE_URL` is fine on a trusted home LAN; `https://` works too, with
@@ -341,6 +342,14 @@ To diagnose, the bot sends the question, domain names, device names and IP addre
 Pi-hole's query log, and your network notes to the Anthropic API. Anthropic doesn't train on
 API data by default. Telegram sees the chat. Nothing else leaves your network, and the
 container opens no ports (it long-polls Telegram).
+
+The container log (`docker logs`) at the default `LOG_LEVEL=INFO` has tool names, how long
+each took, whether it worked and how big the result was, token counts and spend, the length
+of each reply, and audit actions with their proposal number. It leaves out domains, device
+names and IPs, people's names, tool arguments and output, and reply text. An ignored sender
+is logged by Telegram ID only. `LOG_LEVEL=DEBUG` adds all of that content back for
+troubleshooting; turn it off again afterwards. `/data/audit.jsonl` and `/data/usage.jsonl`
+always keep their full records (who, what, and why).
 
 ## Building locally
 

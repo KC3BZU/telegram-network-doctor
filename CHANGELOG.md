@@ -30,6 +30,9 @@ and Docker Hub.
 
 ### Changed
 
+- The log no longer contains domains, device names or IPs, people's names, tool arguments or
+  output, or reply text at the default level: tool lines show name, duration, outcome and
+  result size. `LOG_LEVEL=DEBUG` brings the detail back. (#6)
 - Build inputs are pinned: workflow actions by commit SHA, the Python base image by digest,
   and runtime dependencies (direct and transitive) with hashes in `requirements.lock`.
   Dependabot proposes weekly updates. (#1)
