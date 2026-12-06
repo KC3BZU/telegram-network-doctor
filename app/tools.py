@@ -389,6 +389,22 @@ def find_allow_entry(domain, wild):
     return None
 
 
+def restorable(e):
+    """The parts of an allow entry that Undo restores and that approvals compare; None = no entry."""
+    if not e:
+        return None
+    return {'comment': e.get('comment') or '', 'groups': sorted(e.get('groups') or []),
+            'enabled': bool(e.get('enabled'))}
+
+
+def group_names():
+    """{group id: name}; {} when Pi-hole won't say (names are only for display)."""
+    try:
+        return {g['id']: g.get('name') for g in pihole('GET', '/groups').get('groups', []) if 'id' in g}
+    except (ToolError, KeyError, TypeError, AttributeError):
+        return {}
+
+
 # ---------------------------------------------------------------- website check
 
 def _public_ip(host):
@@ -479,11 +495,13 @@ def http_check(url):
 
 # ---------------------------------------------------------------- writes (only after a tap)
 
-def allowlist_add(domain, wild, comment):
+def allowlist_add(domain, wild, comment, groups=(0,), enabled=True):
+    """Add an allow entry. groups/enabled default to a new rule in the Default group; Undo passes
+    the saved values to put a removed entry back exactly as it was."""
     kind = 'regex' if wild else 'exact'
     entry = wild_regex(domain) if wild else domain
-    r = pihole('POST', '/domains/allow/' + kind,
-               body={'domain': entry, 'comment': comment, 'groups': [0], 'enabled': True})
+    r = pihole('POST', '/domains/allow/' + kind, body={'domain': entry, 'comment': comment,
+                                                       'groups': list(groups), 'enabled': bool(enabled)})
     errs = (r.get('processed') or {}).get('errors') or []
     if errs:
         raise ToolError(f'Pi-hole refused: {errs}')
