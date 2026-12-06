@@ -6,6 +6,10 @@ and Docker Hub.
 
 ## Unreleased
 
+- Service status: a direct check that gets an HTTP 5xx now reports the service as down
+  (reachable but failing), the same rule the reverse-proxy check already used. 4xx and
+  redirects still count as up. A failing app no longer counts as healthy in the stuck-proxy
+  diagnosis. Results carry a new `reachable` field. (#11)
 ### Fixed
 
 - Approval buttons only work for the person the proposal was made for, on the message it was

@@ -95,6 +95,14 @@ def _ctx(verify):
     return ctx
 
 
+def _verdict(code):
+    """Healthy = the app answered without a server error. Auth (401/403) and other 4xx count
+    as healthy: the app is up and only wants a login. 5xx = reachable but failing."""
+    if code >= 500:
+        return {'up': False, 'reachable': True, 'meaning': 'server error: the app answers but is failing'}
+    return {'up': True, 'reachable': True, 'meaning': 'the app answers'}
+
+
 def _direct(url, verify=True):
     t0 = time.monotonic()
     try:
@@ -102,10 +110,10 @@ def _direct(url, verify=True):
         with urllib.request.urlopen(req, timeout=6, context=_ctx(verify) if url.startswith('https') else None) as r:
             code = r.status
     except urllib.error.HTTPError as e:
-        code = e.code  # an HTTP error still means the app answered
+        code = e.code  # the app answered; _verdict decides whether that is healthy
     except (urllib.error.URLError, OSError) as e:
-        return {'up': False, 'error': str(getattr(e, 'reason', e))[:120]}
-    return {'up': True, 'http': code, 'ms': round((time.monotonic() - t0) * 1000)}
+        return {'up': False, 'reachable': False, 'error': str(getattr(e, 'reason', e))[:120]}
+    return {**_verdict(code), 'http': code, 'ms': round((time.monotonic() - t0) * 1000)}
 
 
 def check_url(url, connect_ip=None, verify=True):
@@ -142,12 +150,11 @@ def check_url(url, connect_ip=None, verify=True):
     except (IndexError, ValueError):
         return {**out, 'up': False, 'error': f'odd response {head[:60]!r}'}
     out.update(http=code, ms=round((time.monotonic() - t0) * 1000))
+    out.update(_verdict(code))
     if code in (502, 503, 504):
-        out.update(up=False, meaning='the proxy answers but the app behind it does not')
+        out.update(meaning='the proxy answers but the app behind it does not')
     elif code in (301, 302, 303, 307, 308):
-        out.update(up=True, meaning='answers (a redirect, often to a login page)')
-    else:
-        out.update(up=code < 500, meaning='the app answers' if code < 500 else 'server error')
+        out.update(meaning='answers (a redirect, often to a login page)')
     return out
 
 
