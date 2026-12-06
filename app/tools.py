@@ -119,6 +119,29 @@ def stamp(t):
 
 # ---------------------------------------------------------------- Pi-hole API
 
+class RedirectRefused(urllib.error.URLError):
+    """The Pi-hole API answered with a redirect. Names both ends, never the password or sid."""
+
+    def __init__(self, url, code, location):
+        p = urllib.parse.urlsplit(url)
+        self.url, self.code, self.location = url, code, location
+        super().__init__(f'Pi-hole at {p.scheme}://{p.netloc} answered HTTP {code} redirecting to '
+                         f'{location}; requests that carry the password or session never follow '
+                         'redirects, so set PIHOLE_URL to the final address (scheme, host and port)')
+
+    def __str__(self):
+        return self.reason
+
+
+class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    """urllib's default redirect handler re-sends request headers (X-FTL-SID) to the new address,
+    even another host or plain http. Pi-hole API requests fail instead."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        fp.close()
+        raise RedirectRefused(req.full_url, code, newurl)
+
+
 class PiHole:
     """Pi-hole v6 REST API client. Logs in with PIHOLE_PASSWORD (an app password works) when
     one is set, keeps the session, and logs in again when it expires."""
@@ -131,6 +154,8 @@ class PiHole:
             self.ctx = ssl.create_default_context()
             self.ctx.check_hostname = False
             self.ctx.verify_mode = ssl.CERT_NONE
+        handlers = [_RefuseRedirects] + ([urllib.request.HTTPSHandler(context=self.ctx)] if self.ctx else [])
+        self.opener = urllib.request.build_opener(*handlers)
 
     def _raw(self, method, path, body=None, params=None, sid=None):
         url = self.base + path
@@ -141,13 +166,15 @@ class PiHole:
         if sid:
             headers['X-FTL-SID'] = sid
         req = urllib.request.Request(url, data=data, method=method, headers=headers)
-        with urllib.request.urlopen(req, timeout=45, context=self.ctx) as r:
+        with self.opener.open(req, timeout=45) as r:
             raw = r.read()
         return json.loads(raw) if raw else {}
 
     def login(self):
         try:
             r = self._raw('POST', '/auth', body={'password': self.password or ''})
+        except RedirectRefused as e:
+            raise ToolError(str(e)) from None
         except urllib.error.HTTPError as e:
             if e.code == 401:
                 raise ToolError('Pi-hole rejected PIHOLE_PASSWORD (use the web password or an app '
@@ -168,6 +195,8 @@ class PiHole:
                 sid = self.sid
             try:
                 return self._raw(method, path, body, params, sid)
+            except RedirectRefused as e:
+                raise ToolError(str(e)) from None
             except urllib.error.HTTPError as e:
                 if e.code == 401 and attempt == 1:
                     with self.lock:

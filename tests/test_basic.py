@@ -68,6 +68,7 @@ class FakePiHole(BaseHTTPRequestHandler):
     allow = []    # allow entries, as Pi-hole v6 returns them
     writes = 0
     groups = [{'id': 0, 'name': 'Default'}, {'id': 2, 'name': 'Kids'}]
+    seen = []                              # (method, path, headers) of every request
 
     def log_message(self, *a):
         pass
@@ -96,6 +97,7 @@ class FakePiHole(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_POST(self):
+        self.seen.append(('POST', self.path, dict(self.headers)))
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         kind, _ = self._domain_path()
         if kind:
@@ -114,6 +116,7 @@ class FakePiHole(BaseHTTPRequestHandler):
         self._send(404, {})
 
     def do_GET(self):
+        self.seen.append(('GET', self.path, dict(self.headers)))
         if self.headers.get('X-FTL-SID') not in self.sessions:
             return self._send(401, {'error': {'key': 'unauthorized'}})
         if self.path.startswith('/api/dns/blocking'):
@@ -133,6 +136,7 @@ class FakePiHole(BaseHTTPRequestHandler):
 @pytest.fixture
 def fake_pihole():
     FakePiHole.sessions, FakePiHole.logins, FakePiHole.allow, FakePiHole.writes = set(), 0, [], 0
+    FakePiHole.seen = []
     srv = HTTPServer(('127.0.0.1', 0), FakePiHole)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     yield f'http://127.0.0.1:{srv.server_port}/api'
@@ -153,6 +157,54 @@ def test_pihole_bad_or_missing_password(fake_pihole):
         tools.PiHole(fake_pihole, 'wrong').call('GET', '/dns/blocking')
     with pytest.raises(tools.ToolError, match='set PIHOLE_PASSWORD'):
         tools.PiHole(fake_pihole, None).call('GET', '/dns/blocking')
+
+
+@pytest.fixture
+def redirector(fake_pihole):
+    """A server on another port that answers everything with a redirect to the fake Pi-hole."""
+    to = fake_pihole.rsplit('/api', 1)[0]
+    state = {'code': 302}
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            self.send_response(state['code'])
+            self.send_header('Location', to + self.path)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+
+        do_POST = do_GET
+
+    srv = HTTPServer(('127.0.0.1', 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield f'http://127.0.0.1:{srv.server_port}/api', state
+    srv.shutdown()
+
+
+@pytest.mark.parametrize('code', [301, 302, 303, 307, 308])
+def test_pihole_login_refuses_redirect(redirector, fake_pihole, code):
+    url, state = redirector
+    state['code'] = code
+    with pytest.raises(tools.ToolError, match='never follow redirects') as e:
+        tools.PiHole(url, 'synthetic-password').call('GET', '/dns/blocking')
+    msg = str(e.value)
+    assert url.rsplit('/api', 1)[0] in msg and fake_pihole in msg and str(code) in msg
+    assert 'synthetic-password' not in msg
+    assert FakePiHole.seen == []           # nothing, password or not, reached the other server
+
+
+@pytest.mark.parametrize('code', [301, 302, 307])
+def test_pihole_session_refuses_redirect(redirector, code):
+    url, state = redirector
+    state['code'] = code
+    c = tools.PiHole(url, 'synthetic-password')
+    c.sid = 'synthetic-sid'                # already logged in: the request carries X-FTL-SID
+    with pytest.raises(tools.ToolError, match='set PIHOLE_URL to the final address') as e:
+        c.call('GET', '/dns/blocking')
+    assert 'synthetic-sid' not in str(e.value)
+    assert FakePiHole.seen == []
 
 
 # ---------------------------------------------------------------- services file

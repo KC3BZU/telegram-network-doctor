@@ -326,6 +326,13 @@ mounted at `/run/secrets/<name in lower case>`.
 | `DATA_DIR` | `/data` | |
 | `TZ` | `Etc/UTC` | |
 
+Plain `http://` for `PIHOLE_URL` is fine on a trusted home LAN; `https://` works too, with
+certificate checks unless `PIHOLE_VERIFY_TLS=0`. Pi-hole API requests carry the password or
+session ID, so they never follow redirects: they can't be sent on to another host or
+downgraded to `http://`. Point `PIHOLE_URL` at the final address, with the right scheme and
+port (e.g. `https://192.168.1.5` if Pi-hole redirects HTTP to HTTPS): a redirect shows up as
+an error naming both addresses.
+
 Spend figures are estimates from token counts; the Anthropic Console has the real bill.
 
 ## Privacy
