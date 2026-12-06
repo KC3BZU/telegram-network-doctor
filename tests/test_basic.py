@@ -547,7 +547,7 @@ def test_expired_and_stale_refused(approvals):
 
 # ---------------------------------------------------------------- daily budget
 
-class FakeModel:
+class BudgetModel:
     """Stands in for the Anthropic client: every request asks for one more tool call (or answers,
     with answer=True) and costs 1k input + 10k output tokens ($0.102 on the Sonnet prices)."""
     def __init__(self, answer=False, delay=0.0):
@@ -585,7 +585,7 @@ def budget_bot(env, monkeypatch):
 
 def test_budget_stops_a_multi_round_turn(budget_bot):
     bot, make, _ = budget_bot
-    model = FakeModel()
+    model = BudgetModel()
     b = make(model)
     reply = b.ask_claude(bot.Conversation(), 'Sam', 'loop forever')
     assert reply == bot.BUDGET_USED_UP
@@ -595,7 +595,7 @@ def test_budget_stops_a_multi_round_turn(budget_bot):
 
 def test_concurrent_chats_overshoot_by_one_request_at_most(budget_bot):
     bot, make, _ = budget_bot
-    model = FakeModel(answer=True, delay=0.05)
+    model = BudgetModel(answer=True, delay=0.05)
     b = make(model)
     b.ledger.spent = 0.95  # room for one request; without reservations all 12 would get in
     replies = []
@@ -612,11 +612,11 @@ def test_concurrent_chats_overshoot_by_one_request_at_most(budget_bot):
 
 def test_failed_request_releases_and_day_rollover_resets(budget_bot):
     bot, make, day = budget_bot
-    b = make(FakeModel(answer=True))
+    b = make(BudgetModel(answer=True))
 
     def boom(**kw):
         raise RuntimeError('network down')
-    b.claude = FakeModel()
+    b.claude = BudgetModel()
     b.claude.beta.messages.create = boom
     with pytest.raises(RuntimeError):
         b.ask_claude(bot.Conversation(), 'Sam', 'hi')
@@ -626,13 +626,13 @@ def test_failed_request_releases_and_day_rollover_resets(budget_bot):
     assert b.ledger.reserve(0) is None
     day[0] = datetime.date(2026, 12, 7)
     assert b.ledger.remaining() == bot.DAILY_BUDGET
-    b.claude = FakeModel(answer=True)
+    b.claude = BudgetModel(answer=True)
     assert b.ask_claude(bot.Conversation(), 'Sam', 'hi') == 'done'
 
 
 def test_busy_when_all_turn_slots_are_taken(budget_bot, monkeypatch):
     bot, make, _ = budget_bot
-    b = make(FakeModel(answer=True))
+    b = make(BudgetModel(answer=True))
     b.convs, b.ignored, sent = {}, {}, []
     b.tg = type('TG', (), {'send': lambda self, chat, text, buttons=None: sent.append(text)})()
     monkeypatch.setattr(bot, 'TURNS', threading.BoundedSemaphore(1))
