@@ -4,6 +4,13 @@ All notable changes to Network Doctor (telegram-network-doctor). Versions follow
 [semantic versioning](https://semver.org); each release is a `vX.Y.Z` tag with images on GHCR
 and Docker Hub.
 
+## Unreleased
+
+- Build inputs are pinned: workflow actions by commit SHA, the Python base image by digest,
+  and runtime dependencies (direct and transitive) with hashes in `requirements.lock`.
+  Dependabot proposes weekly updates. (#1)
+- Optional status helper in `docker-compose.yaml` pinned to `docker:29.10.1-cli` by digest.
+
 ## 0.1.0 (2026-12-06)
 
 First public release.
