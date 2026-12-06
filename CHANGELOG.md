@@ -6,6 +6,10 @@ and Docker Hub.
 
 ## Unreleased
 
+- Service status: a direct check that gets an HTTP 5xx now reports the service as down
+  (reachable but failing), the same rule the reverse-proxy check already used. 4xx and
+  redirects still count as up. A failing app no longer counts as healthy in the stuck-proxy
+  diagnosis. Results carry a new `reachable` field. (#11)
 ### Fixed
 
 - Approval buttons only work for the person the proposal was made for, on the message it was
@@ -30,6 +34,9 @@ and Docker Hub.
 
 ### Changed
 
+- The log no longer contains domains, device names or IPs, people's names, tool arguments or
+  output, or reply text at the default level: tool lines show name, duration, outcome and
+  result size. `LOG_LEVEL=DEBUG` brings the detail back. (#6)
 - Build inputs are pinned: workflow actions by commit SHA, the Python base image by digest,
   and runtime dependencies (direct and transitive) with hashes in `requirements.lock`.
   Dependabot proposes weekly updates. (#1)

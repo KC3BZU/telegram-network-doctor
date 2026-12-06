@@ -2,6 +2,7 @@
 import datetime
 import importlib
 import json
+import logging
 import os
 import sys
 import threading
@@ -240,6 +241,52 @@ def test_diagnose_stuck_proxy():
           {'service': 'b', 'direct': {'up': True}, 'through_proxy': hung}]
     assert 'diagnosis' in services.diagnose(rs)
     assert services.diagnose(rs[:1]) == {}
+
+
+@pytest.fixture
+def status_server():
+    """Answers GET /<code> with that HTTP status; /slow never answers in time."""
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            code = int(self.path.strip('/'))
+            self.send_response(code)
+            if code in (301, 302):
+                self.send_header('Location', 'http://127.0.0.1:1/login')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+    srv = HTTPServer(('127.0.0.1', 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield f'http://127.0.0.1:{srv.server_port}'
+    srv.shutdown()
+
+
+@pytest.mark.parametrize('code,up', [(200, True), (401, True), (403, True), (404, True),
+                                     (500, False), (502, False), (503, False)])
+def test_direct_and_proxy_agree_on_5xx(status_server, code, up):
+    d = services._direct(f'{status_server}/{code}')
+    p = services.check_url(f'{status_server}/{code}')
+    assert d['up'] is up and p['up'] is up
+    assert d['reachable'] and p['reachable'] and d['http'] == p['http'] == code
+
+
+def test_redirect_is_up_on_proxy_path(status_server):
+    p = services.check_url(f'{status_server}/302')
+    assert p['up'] and p['http'] == 302 and 'redirect' in p['meaning']
+
+
+def test_unreachable_is_down_not_reachable():
+    d = services._direct('http://127.0.0.1:1/')
+    assert d['up'] is False and d['reachable'] is False
+
+
+def test_failing_app_does_not_count_as_healthy_in_diagnosis():
+    hung = {'error': 'no response: timed out'}
+    rs = [{'service': 'a', 'direct': {'up': False, 'reachable': True, 'http': 500}, 'through_proxy': hung},
+          {'service': 'b', 'direct': {'up': False, 'reachable': True, 'http': 503}, 'through_proxy': hung}]
+    assert services.diagnose(rs) == {}
 
 
 def test_container_status(tmp_path, monkeypatch):
@@ -593,3 +640,57 @@ def test_busy_when_all_turn_slots_are_taken(budget_bot, monkeypatch):
     bot.TURNS.acquire()
     b.on_message({'from': {'id': 123456789}, 'chat': {'id': 1, 'type': 'private'}, 'text': 'hi'})
     assert sent == ["I'm busy with other questions. Try again in a minute."]
+
+
+# ---------------------------------------------------------------- logging
+
+class FakeModel:
+    """Plays back canned responses in place of the Anthropic client."""
+    def __init__(self, *responses):
+        from types import SimpleNamespace as NS
+        self.NS, self.responses = NS, list(responses)
+        self.beta = NS(messages=NS(create=self.create))
+
+    def create(self, **kw):
+        stop, blocks = self.responses.pop(0)
+        usage = self.NS(input_tokens=100, output_tokens=50, cache_creation_input_tokens=0,
+                        cache_read_input_tokens=0)
+        return self.NS(stop_reason=stop, usage=usage, content=[self.NS(**b) for b in blocks])
+
+
+def fake_bot(bot, model):
+    b = object.__new__(bot.Bot)
+    b.claude, b.ledger, b.system, b.tools = model, bot.Ledger(), 'sys', []
+    return b
+
+
+def run_tool_turn(bot, monkeypatch):
+    monkeypatch.setitem(bot.READ_TOOLS, 'recent_queries', lambda a: [
+        {'domain': 'secret-shop.example.com', 'clients': ['robins-iphone', '192.0.2.44']}])
+    model = FakeModel(
+        ('tool_use', [{'type': 'tool_use', 'id': 't1', 'name': 'recent_queries',
+                       'input': {'client': 'robins-iphone', 'domain_contains': 'secret-shop'}}]),
+        ('end_turn', [{'type': 'text', 'text': 'secret-shop.example.com is blocked on robins-iphone.'}]))
+    reply = fake_bot(bot, model).ask_claude(bot.Conversation(), 'Robin', 'why is secret-shop down?')
+    assert 'secret-shop' in reply
+
+
+SENSITIVE = ('secret-shop', 'robins-iphone', '192.0.2.44', 'Robin')
+
+
+def test_info_logs_have_no_content(env, monkeypatch, caplog):
+    monkeypatch.delenv('LOG_LEVEL', raising=False)
+    bot = load_bot()
+    caplog.set_level(logging.DEBUG)  # capture everything the bot's own level lets through
+    run_tool_turn(bot, monkeypatch)
+    text = caplog.text
+    assert 'tool recent_queries ok in' in text and '1 items' in text and 'reply: ' in text
+    assert not [s for s in SENSITIVE if s in text], text
+
+
+def test_debug_logs_have_content(env, monkeypatch, caplog):
+    monkeypatch.setenv('LOG_LEVEL', 'debug')
+    bot = load_bot()
+    caplog.set_level(logging.DEBUG)
+    run_tool_turn(bot, monkeypatch)
+    assert all(s in caplog.text for s in SENSITIVE), caplog.text
