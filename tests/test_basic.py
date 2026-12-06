@@ -157,6 +157,52 @@ def test_diagnose_stuck_proxy():
     assert services.diagnose(rs[:1]) == {}
 
 
+@pytest.fixture
+def status_server():
+    """Answers GET /<code> with that HTTP status; /slow never answers in time."""
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            code = int(self.path.strip('/'))
+            self.send_response(code)
+            if code in (301, 302):
+                self.send_header('Location', 'http://127.0.0.1:1/login')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+    srv = HTTPServer(('127.0.0.1', 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    yield f'http://127.0.0.1:{srv.server_port}'
+    srv.shutdown()
+
+
+@pytest.mark.parametrize('code,up', [(200, True), (401, True), (403, True), (404, True),
+                                     (500, False), (502, False), (503, False)])
+def test_direct_and_proxy_agree_on_5xx(status_server, code, up):
+    d = services._direct(f'{status_server}/{code}')
+    p = services.check_url(f'{status_server}/{code}')
+    assert d['up'] is up and p['up'] is up
+    assert d['reachable'] and p['reachable'] and d['http'] == p['http'] == code
+
+
+def test_redirect_is_up_on_proxy_path(status_server):
+    p = services.check_url(f'{status_server}/302')
+    assert p['up'] and p['http'] == 302 and 'redirect' in p['meaning']
+
+
+def test_unreachable_is_down_not_reachable():
+    d = services._direct('http://127.0.0.1:1/')
+    assert d['up'] is False and d['reachable'] is False
+
+
+def test_failing_app_does_not_count_as_healthy_in_diagnosis():
+    hung = {'error': 'no response: timed out'}
+    rs = [{'service': 'a', 'direct': {'up': False, 'reachable': True, 'http': 500}, 'through_proxy': hung},
+          {'service': 'b', 'direct': {'up': False, 'reachable': True, 'http': 503}, 'through_proxy': hung}]
+    assert services.diagnose(rs) == {}
+
+
 def test_container_status(tmp_path, monkeypatch):
     monkeypatch.setattr(services, 'STATUS_DIR', str(tmp_path))
     assert 'error' in services.container_status()

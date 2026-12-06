@@ -4,6 +4,13 @@ All notable changes to Network Doctor (telegram-network-doctor). Versions follow
 [semantic versioning](https://semver.org); each release is a `vX.Y.Z` tag with images on GHCR
 and Docker Hub.
 
+## Unreleased
+
+- Service status: a direct check that gets an HTTP 5xx now reports the service as down
+  (reachable but failing), the same rule the reverse-proxy check already used. 4xx and
+  redirects still count as up. A failing app no longer counts as healthy in the stuck-proxy
+  diagnosis. Results carry a new `reachable` field. (#11)
+
 ## 0.1.0 (2026-12-06)
 
 First public release.
