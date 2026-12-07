@@ -13,6 +13,10 @@ and Docker Hub.
   (status, redirect scheme and host, TLS issuer and expiry, timings) instead of raw header
   text; `status_line`, `location`, `server`, `cf-ray` and `content-type` are replaced by
   `status`, `redirect`, `behind_cloudflare` and `content_type`. (part of #6)
+- Health watch: delivery of the alert and the recovery message is tracked per recipient. A
+  recipient Telegram didn't accept is retried with backoff (1 to 30 min, up to 6 hours, across
+  restarts) without repeating it to the others; the recovery message goes only to people who got
+  the alert. Existing `health_watch.json` files are read as before. (#10)
 
 ## 0.2.0 (2026-12-06)
 

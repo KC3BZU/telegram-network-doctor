@@ -822,14 +822,21 @@ class Bot:
 
     # ---- health watch: one message when a watched service stays unhealthy, one on recovery
 
-    def health_alert(self, text):
-        for uid in HEALTH_ALERT_USERS or list(USERS):
+    def health_alert(self, text, uids=None):
+        """Send to uids (None = every health recipient); returns {uid: delivered}. IDs no longer
+        configured as recipients are left out, so the watcher stops retrying them."""
+        everyone = HEALTH_ALERT_USERS or list(USERS)
+        res = {}
+        for uid in everyone if uids is None else [u for u in uids if u in everyone]:
             try:
                 self.tg.send(uid, text)
-            except RuntimeError as e:
+                res[uid] = True
+            except Exception as e:   # anything: one failure must not hide the others' results
                 log.warning('health alert to %s failed: %s', uid, e)
-        log.info('health alert sent (%d chars)', len(text))
+                res[uid] = False
+        log.info('health alert delivered to %d of %d (%d chars)', sum(res.values()), len(res), len(text))
         log.debug('health alert: %s', text[:200].replace('\n', ' '))
+        return res
 
     # ---- messages
 

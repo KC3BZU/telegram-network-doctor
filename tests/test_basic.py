@@ -401,22 +401,161 @@ def test_parse_watch():
         watch.parse_watch('nopath')
 
 
+class FakeSender:
+    """send(text, uids) for watch.step: records deliveries; ids in `down` fail."""
+    def __init__(self, everyone=(1, 2)):
+        self.everyone, self.down, self.got = list(everyone), set(), []
+
+    def __call__(self, text, uids=None):
+        res = {}
+        for u in self.everyone if uids is None else [u for u in uids if u in self.everyone]:
+            res[u] = u not in self.down
+            if res[u]:
+                self.got.append((u, text))
+        return res
+
+    def to(self, uid):
+        return [t for u, t in self.got if u == uid]
+
+
+def health(f, ok, ts):
+    f.write_text(json.dumps({'ok': ok, 'problems': [] if ok else ['API key rejected'], 'ts': ts}))
+
+
 def test_watch_alerts_once_and_on_recovery(tmp_path):
     f = tmp_path / 'health.json'
-    sent, st = [], {}
-    watch.step('svc', str(f), st, 60, sent.append, now=1000)          # not set up yet: quiet
-    assert sent == [] and not st.get('bad_since')
-    f.write_text(json.dumps({'ok': False, 'problems': ['API key rejected'], 'ts': 1000}))
-    watch.step('svc', str(f), st, 60, sent.append, now=1000)
-    watch.step('svc', str(f), st, 60, sent.append, now=1000 + 30 * 60)  # 30 min: not yet
-    assert sent == []
-    f.write_text(json.dumps({'ok': False, 'problems': ['API key rejected'], 'ts': 1000 + 61 * 60}))
-    watch.step('svc', str(f), st, 60, sent.append, now=1000 + 61 * 60)
-    watch.step('svc', str(f), st, 60, sent.append, now=1000 + 62 * 60)  # no repeat
-    assert len(sent) == 1 and 'API key rejected' in sent[0]
-    f.write_text(json.dumps({'ok': True, 'ts': 1000 + 63 * 60}))
-    watch.step('svc', str(f), st, 60, sent.append, now=1000 + 63 * 60)
-    assert len(sent) == 2 and 'healthy again' in sent[1]
+    send, st = FakeSender(), {}
+    watch.step('svc', str(f), st, 60, send, now=1000)          # not set up yet: quiet
+    assert send.got == [] and not st.get('bad_since')
+    health(f, False, 1000)
+    watch.step('svc', str(f), st, 60, send, now=1000)
+    watch.step('svc', str(f), st, 60, send, now=1000 + 30 * 60)  # 30 min: not yet
+    assert send.got == []
+    health(f, False, 1000 + 61 * 60)
+    watch.step('svc', str(f), st, 60, send, now=1000 + 61 * 60)
+    watch.step('svc', str(f), st, 60, send, now=1000 + 62 * 60)  # no repeat
+    assert len(send.to(1)) == len(send.to(2)) == 1 and 'API key rejected' in send.to(1)[0]
+    health(f, True, 1000 + 63 * 60)
+    watch.step('svc', str(f), st, 60, send, now=1000 + 63 * 60)
+    watch.step('svc', str(f), st, 60, send, now=1000 + 64 * 60)
+    assert len(send.to(1)) == 2 and 'healthy again' in send.to(1)[1] and len(send.to(2)) == 2
+    assert 'outage' not in st and 'recovery' not in st and not st['alerted']
+
+
+def bad_for_an_hour(f, st, send, t=0):
+    health(f, False, t)
+    watch.step('svc', str(f), st, 60, send, now=t + 1)
+    health(f, False, t + 3600)
+    watch.step('svc', str(f), st, 60, send, now=t + 3601)
+    return t + 3601
+
+
+def test_watch_all_fail_then_succeed_with_backoff(tmp_path):
+    f, send, st = tmp_path / 'h.json', FakeSender(), {}
+    send.down = {1, 2}
+    t = bad_for_an_hour(f, st, send)
+    assert send.got == [] and st['outage']['todo'] == [1, 2]
+    watch.step('svc', str(f), st, 60, send, now=t + 30)     # before the 1 min backoff: no try
+    assert st['outage']['tries'] == 1
+    watch.step('svc', str(f), st, 60, send, now=t + 60)     # retried, still failing
+    assert st['outage']['tries'] == 2 and st['outage']['next'] == t + 60 + 120
+    send.down = set()
+    watch.step('svc', str(f), st, 60, send, now=t + 100)    # backing off
+    assert send.got == []
+    watch.step('svc', str(f), st, 60, send, now=t + 180)
+    watch.step('svc', str(f), st, 60, send, now=t + 999)
+    assert len(send.to(1)) == len(send.to(2)) == 1 and st['outage']['todo'] == []
+
+
+def test_watch_backoff_caps_and_gives_up(tmp_path, caplog):
+    f, send, st = tmp_path / 'h.json', FakeSender(), {}
+    send.down = {2}
+    t = bad_for_an_hour(f, st, send)
+    for _ in range(40):
+        t = st['outage']['next']
+        watch.step('svc', str(f), st, 60, send, now=t)
+        if not st['outage']['todo']:
+            break
+        assert st['outage']['next'] - t <= 1800
+    assert st['outage']['todo'] == [] and t - st['outage']['first'] > watch.GIVE_UP
+    assert 'gave up' in caplog.text and send.to(2) == [] and len(send.to(1)) == 1
+
+
+def test_watch_partial_failure_retries_only_the_missed(tmp_path):
+    f, send, st = tmp_path / 'h.json', FakeSender(), {}
+    send.down = {2}
+    t = bad_for_an_hour(f, st, send)
+    assert len(send.to(1)) == 1 and send.to(2) == []
+    send.down = set()
+    watch.step('svc', str(f), st, 60, send, now=t + 60)
+    watch.step('svc', str(f), st, 60, send, now=t + 9999)
+    assert len(send.to(1)) == 1 and len(send.to(2)) == 1      # no duplicate for 1
+    # recovery: 1 gets it, 2 fails and is retried alone
+    send.down = {2}
+    health(f, True, t + 10_000)
+    watch.step('svc', str(f), st, 60, send, now=t + 10_000)
+    assert st['recovery']['todo'] == [2] and 'healthy again' in send.to(1)[-1]
+    send.down = set()
+    watch.step('svc', str(f), st, 60, send, now=t + 10_060)
+    assert [len(send.to(u)) for u in (1, 2)] == [2, 2] and 'recovery' not in st
+
+
+def test_watch_exception_from_sender_retries_everyone(tmp_path):
+    f, st = tmp_path / 'h.json', {}
+    def boom(text, uids=None):
+        raise RuntimeError('network down')
+    t = bad_for_an_hour(f, st, boom)
+    assert st['outage']['todo'] is None and st['outage']['tries'] == 1
+    send = FakeSender()
+    watch.step('svc', str(f), st, 60, send, now=t + 60)
+    assert len(send.to(1)) == len(send.to(2)) == 1
+
+
+def test_watch_recovery_while_undelivered(tmp_path):
+    f, send, st = tmp_path / 'h.json', FakeSender(), {}
+    send.down = {2}
+    t = bad_for_an_hour(f, st, send)
+    send.down = set()
+    health(f, True, t + 10)
+    watch.step('svc', str(f), st, 60, send, now=t + 10)     # recovered before 2 got the alert
+    assert send.to(2) == [] and 'healthy again' in send.to(1)[-1] and 'outage' not in st
+    # nobody got the alert: no recovery message at all
+    st, send = {}, FakeSender()
+    send.down = {1, 2}
+    t = bad_for_an_hour(f, st, send)
+    send.down = set()
+    health(f, True, t + 10)
+    watch.step('svc', str(f), st, 60, send, now=t + 10)
+    assert send.got == [] and 'recovery' not in st
+
+
+def test_watch_state_survives_restart(tmp_path):
+    f, send, st = tmp_path / 'h.json', FakeSender(), {}
+    send.down = {2}
+    t = bad_for_an_hour(f, st, send)
+    state = json.loads(json.dumps({'svc': st}))            # saved and loaded by a new process
+    send2 = FakeSender()
+    watch.step('svc', str(f), state['svc'], 60, send2, now=t + 60)
+    assert send2.to(1) == [] and len(send2.to(2)) == 1
+    health(f, True, t + 100)
+    state = json.loads(json.dumps(state))
+    watch.step('svc', str(f), state['svc'], 60, send2, now=t + 100)
+    assert len(send2.to(1)) == 1 and len(send2.to(2)) == 2
+
+
+def test_watch_loads_old_state_format(tmp_path):
+    f, send = tmp_path / 'h.json', FakeSender()
+    st = {'seen': True, 'bad_since': 1000, 'alerted': True}   # 0.2 health_watch.json entry
+    health(f, False, 5000)
+    watch.step('svc', str(f), st, 60, send, now=5000)
+    assert send.got == []                                    # already alerted: no repeat
+    health(f, True, 5100)
+    watch.step('svc', str(f), st, 60, send, now=5100)
+    assert [len(send.to(u)) for u in (1, 2)] == [1, 1]      # recovery to every recipient
+    assert st == {'seen': True, 'bad_since': None, 'alerted': False}
+    st = {'seen': True, 'bad_since': None, 'alerted': False}
+    watch.step('svc', str(f), st, 60, send, now=5200)
+    assert len(send.got) == 2
 
 
 def test_watch_stale_and_missing(tmp_path):
@@ -461,6 +600,18 @@ def test_secret_sources(env, monkeypatch):
     assert bot.secret('NOT_SET_ANYWHERE', required=False) is None
     with pytest.raises(SystemExit):
         bot.secret('NOT_SET_ANYWHERE')
+
+
+def test_health_alert_reports_each_recipient(env):
+    bot = load_bot()
+    b = object.__new__(bot.Bot)
+    class TG:
+        def send(self, uid, text):
+            if uid == 987654321:
+                raise RuntimeError('Telegram sendMessage: 403 Forbidden')
+    b.tg = TG()
+    assert b.health_alert('x') == {123456789: True, 987654321: False}
+    assert b.health_alert('x', [987654321, 555]) == {987654321: False}   # 555: not a recipient
 
 
 def test_users_and_prompt(env):
