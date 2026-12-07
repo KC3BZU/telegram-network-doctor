@@ -22,8 +22,8 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-import anthropic
-
+import pricing
+import providers
 import services
 import tools
 import watch
@@ -82,10 +82,6 @@ HEALTH_ALERT_USERS = [int(x) for x in os.environ.get('HEALTH_ALERT_USERS', '').r
 
 USERS = parse_users(os.environ.get('TELEGRAM_ALLOWED_USERS', ''))
 
-# USD per million tokens: input, output. Cache writes 1.25x input, reads ~0.05x input.
-# Estimates for the daily cap only; the Anthropic Console has the real bill.
-PRICES = {'claude-opus-5-5': (4.0, 20.0), 'claude-sonnet-5-5': (2.0, 10.0),
-          'claude-haiku-5-5': (0.10, 0.50)}
 
 
 def network_notes():
@@ -310,6 +306,9 @@ class Progress:
 
 # ---------------------------------------------------------------- spend + audit
 
+TOKEN_FIELDS = ('input_tokens', 'output_tokens', 'cache_creation_input_tokens',
+                'cache_read_input_tokens')
+
 BUDGET_USED_UP = (f'The daily API budget (${DAILY_BUDGET:.2f}) is used up, or held by questions '
                   'still running. It resets at midnight.')
 
@@ -317,17 +316,24 @@ BUDGET_USED_UP = (f'The daily API budget (${DAILY_BUDGET:.2f}) is used up, or he
 class Ledger:
     """Today's spend. Each model request first reserves its worst case (reserve), which fails
     once spent + reserved reach the cap, and settles to the real cost when it ends (add or
-    release). So concurrent requests can overshoot the cap by at most one request."""
-    def __init__(self, clock=datetime.date.today):
+    release). So concurrent requests can overshoot the cap by at most one request (with its
+    fallback attempts, which are each charged at the rate of the model that ran them).
+    usage.jsonl gets one line per billed attempt: provider, the model that ran, tokens, USD."""
+    def __init__(self, clock=datetime.date.today, prices=None):
         self.lock, self.clock = threading.Lock(), clock
+        self.prices = prices or pricing.Prices()
         self.path = os.path.join(DATA, 'usage.jsonl')
         self.today, self.spent, self.reserved = self._day(), 0.0, 0.0
+        self.by_model = {}
         try:
             with open(self.path) as f:
                 for line in f:
                     r = json.loads(line)
                     if r.get('day') == self.today:
                         self.spent += r.get('usd', 0)
+                        if r.get('usd'):
+                            m = r.get('model', '?')
+                            self.by_model[m] = self.by_model.get(m, 0) + r['usd']
         except FileNotFoundError:
             pass
 
@@ -336,7 +342,7 @@ class Ledger:
 
     def _roll(self):  # call with the lock held
         if self._day() != self.today:
-            self.today, self.spent, self.reserved = self._day(), 0.0, 0.0
+            self.today, self.spent, self.reserved, self.by_model = self._day(), 0.0, 0.0, {}
 
     def remaining(self):
         with self.lock:
@@ -346,8 +352,9 @@ class Ledger:
     def reserve(self, input_tokens):
         """Hold the worst case for one request: all input written to cache, max_tokens out.
         Returns the amount held, or None if the budget is used up."""
-        pin, pout = PRICES.get(MODEL, PRICES['claude-opus-5-5'])
-        est = (input_tokens * pin * 1.25 + MAX_TOKENS * pout) / 1e6
+        rate = self.prices.rates.get(MODEL) or self.prices.ceiling()
+        est = (input_tokens * (rate.cache_write if rate.cache_write is not None else rate.input * 1.25)
+               + MAX_TOKENS * rate.output) / 1e6
         with self.lock:
             self._roll()
             if DAILY_BUDGET - self.spent - self.reserved <= 0:
@@ -359,21 +366,33 @@ class Ledger:
         with self.lock:
             self.reserved = max(0.0, self.reserved - held)  # 0 after a day rollover
 
-    def add(self, user, usage, held=0.0):
-        pin, pout = PRICES.get(MODEL, PRICES['claude-opus-5-5'])
-        u = {k: getattr(usage, k, 0) or 0 for k in
-             ('input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens')}
-        usd = (u['input_tokens'] * pin + u['cache_creation_input_tokens'] * pin * 1.25
-               + u['cache_read_input_tokens'] * pin * 0.05 + u['output_tokens'] * pout) / 1e6
+    def add(self, user, turn, held=0.0, model=None):
+        """Settle one request: every attempt the providers.Turn reports is recorded and charged
+        at the rate of the model that ran it. Returns the USD."""
+        model = model or MODEL
+        recs, total = [], 0.0
+        for a in turn.attempts:
+            usd, how = self.prices.cost(a)
+            total += usd
+            rec = {'user': user, 'provider': a.provider, 'model': a.model}
+            if a.model != model:
+                rec['requested'] = model
+            rec.update(usd=round(usd, 5), **{k: getattr(a, k) for k in TOKEN_FIELDS})
+            if a.searches:
+                rec['searches'] = a.searches
+            if how != 'rate':
+                rec['priced'] = how
+            recs.append((usd, rec))
         with self.lock:
             self._roll()
             self.reserved = max(0.0, self.reserved - held)
-            self.spent += usd
-            rec = {'ts': time.time(), 'day': self.today, 'user': user, 'model': MODEL,
-                   'usd': round(usd, 5), **u}
             with open(self.path, 'a') as f:
-                f.write(json.dumps(rec) + '\n')
-        return usd
+                for usd, rec in recs:
+                    self.spent += usd
+                    if usd:
+                        self.by_model[rec['model']] = self.by_model.get(rec['model'], 0) + usd
+                    f.write(json.dumps({'ts': time.time(), 'day': self.today, **rec}) + '\n')
+        return total
 
 
 def audit(**rec):
@@ -480,8 +499,7 @@ def active_tools(lan_dns, services_on, containers_on, allow_changes):
         t['description'] = t['description'].replace(
             'LAN_DNS_PLACEHOLDER', 'an unfiltered LAN resolver (usually the router) and ' if lan_dns else 'and '
         ).replace('SERVICE_NAMES', ', '.join(services.catalog()['services']) if services_on else '')
-        out.append(t)
-    out[-1] = {**out[-1], 'cache_control': {'type': 'ephemeral'}}  # caches tools + system prompt
+        out.append(providers.ToolDef(t['name'], t['description'], t['input_schema']))
     return out
 
 
@@ -501,9 +519,16 @@ class Conversation:
 
 class Bot:
     def __init__(self):
+        try:
+            if not pricing.Prices().known('anthropic', MODEL):
+                sys.exit(f'network-doctor: no price for {MODEL}, so DAILY_BUDGET_USD can\'t be enforced. '
+                         'Set MODEL_PRICES, e.g. MODEL_PRICES="model=1.25/10" (USD per million '
+                         'input/output tokens).')
+        except ValueError as e:   # a malformed MODEL_PRICES
+            sys.exit(f'network-doctor: {e}')
         self.tg = Telegram(secret('TELEGRAM_BOT_TOKEN'))
-        self.claude = anthropic.Anthropic(api_key=secret('ANTHROPIC_API_KEY'), max_retries=3,
-                                          timeout=180)
+        self.provider = providers.AnthropicProvider(secret('ANTHROPIC_API_KEY'), fallbacks=FALLBACKS,
+                                                    timeout=180)
         tools.configure(secret('PIHOLE_PASSWORD', required=False))
         try:
             lan = bool(tools.lan_dns())
@@ -516,7 +541,7 @@ class Bot:
         self.system = build_system_prompt(USERS, network_notes(), lan, svc_on, ctr_on, ALLOW_CHANGES,
                                           tools.PROVIDER_DETAIL)
         self.tools = active_tools(lan, svc_on, ctr_on, ALLOW_CHANGES)
-        log.info('tools: %s', ', '.join(t['name'] for t in self.tools))
+        log.info('tools: %s', ', '.join(t.name for t in self.tools))
         self.ledger = Ledger()
         self.convs = {}
         self.proposals = {}
@@ -534,45 +559,41 @@ class Bot:
             note = ' '.join(conv.notes) + '\n'
             conv.notes = []
         now = datetime.datetime.now().strftime('%a %Y-%m-%d %H:%M')
-        conv.messages.append({'role': 'user', 'content': [
-            {'type': 'text', 'text': f'[{now}, from {who}]\n{note}{text}'}]})
+        conv.messages.append({'role': 'user', 'text': f'[{now}, from {who}]\n{note}{text}'})
         conv.last = time.time()
-        extra = {}
-        if FALLBACKS and not MODEL.startswith('claude-haiku'):  # Haiku has no server-side fallback
-            extra = {'betas': ['server-side-fallback-2026-07-01'], 'fallbacks': FALLBACKS}
 
         for round_no in range(MAX_ROUNDS + 1):
             # ~3 characters per token, on the generous side
-            size = len(self.system) + len(json.dumps([self.tools, conv.messages], default=str))
+            size = len(self.system) + len(json.dumps([self.tools, conv.messages],
+                                                     default=lambda o: getattr(o, '__dict__', str(o))))
             held = self.ledger.reserve(size // 3)
             if held is None:
                 conv.messages, conv.context_tokens = [], 0
                 return BUDGET_USED_UP
             try:
-                resp = self.claude.beta.messages.create(
+                turn = self.provider.turn(
                     model=MODEL, max_tokens=MAX_TOKENS, system=self.system, tools=self.tools,
-                    messages=conv.messages, output_config={'effort': EFFORT},
-                    cache_control={'type': 'ephemeral'}, **extra)
+                    messages=conv.messages, effort=EFFORT, fallback=True, cache=True)
             except BaseException:
                 self.ledger.release(held)
                 raise
-            usd = self.ledger.add(who, resp.usage, held)
-            u = resp.usage
-            conv.context_tokens = (u.input_tokens or 0) + (u.cache_read_input_tokens or 0) + \
-                (u.cache_creation_input_tokens or 0)
-            log.info('claude round=%d stop=%s in=%s cache_r=%s cache_w=%s out=%s $%.4f',
-                     round_no, resp.stop_reason, u.input_tokens, u.cache_read_input_tokens,
+            usd = self.ledger.add(who, turn, held)
+            u = turn.usage
+            conv.context_tokens = u.input_tokens + u.cache_read_input_tokens + \
+                u.cache_creation_input_tokens
+            log.info('model round=%d stop=%s in=%s cache_r=%s cache_w=%s out=%s $%.4f',
+                     round_no, turn.finish, u.input_tokens, u.cache_read_input_tokens,
                      u.cache_creation_input_tokens, u.output_tokens, usd)
-            conv.messages.append({'role': 'assistant', 'content': resp.content})
+            conv.messages.append(turn.message())
 
-            if resp.stop_reason == 'refusal':
+            if turn.finish == 'refusal':
                 conv.messages, conv.context_tokens = [], 0
-                return 'Claude declined to answer that one. Try rephrasing it.'
-            if resp.stop_reason == 'pause_turn':
+                return 'The model declined to answer that one. Try rephrasing it.'
+            if turn.finish == 'pause':
                 continue
-            calls = [b for b in resp.content if b.type == 'tool_use']
-            said = '\n\n'.join(b.text for b in resp.content if b.type == 'text').strip()
-            if resp.stop_reason != 'tool_use' or not calls:
+            calls = turn.tool_calls
+            said = turn.text
+            if turn.finish != 'tool_calls' or not calls:
                 log.info('reply: %d chars after %d rounds', len(said), round_no + 1)
                 log.debug('reply to %s: %s', who, said[:300].replace('\n', ' '))
                 return said or '(no answer)'
@@ -584,8 +605,8 @@ class Bot:
             def one(c):
                 if round_no >= MAX_ROUNDS:
                     return 'Tool budget for this question is used up. Answer now with what you know.', True
-                i = progress.start(c.name, c.input) if progress else None
-                content, err = self.run_tool(conv, who, c.name, c.input)
+                i = progress.start(c.name, c.args) if progress else None
+                content, err = self.run_tool(conv, who, c.name, c.args)
                 if progress:
                     progress.finish(i, not err)
                 return content, err
@@ -597,9 +618,8 @@ class Bot:
             for c in calls:
                 if c.id not in done:
                     done[c.id] = one(c)
-            results = [{'type': 'tool_result', 'tool_use_id': c.id, 'content': done[c.id][0],
-                        'is_error': done[c.id][1]} for c in calls]
-            conv.messages.append({'role': 'user', 'content': results})
+            conv.messages.append({'role': 'tool_results', 'results': [
+                providers.ToolResult(c.id, *done[c.id]) for c in calls]})
 
         conv.messages, conv.context_tokens = [], 0
         return 'I ran out of steps on that one. Ask again, maybe more specifically.'
@@ -607,6 +627,9 @@ class Bot:
     def run_tool(self, conv, who, name, args):
         log.debug('tool %s args %s', name, json.dumps(args)[:300])
         t0 = time.monotonic()
+        if not isinstance(args, dict):
+            log.info('tool %s bad arguments (not an object)', name)
+            return 'bad arguments: tool arguments must be a JSON object', True
         try:
             if name == 'propose_allowlist_change':
                 if not ALLOW_CHANGES:
@@ -881,12 +904,15 @@ class Bot:
                 'phone" or "is the network blocking example.com?". I check the Pi-hole and the '
                 'network, and if the Pi-hole is the problem I '
                 + ('can propose an allowlist fix for you to approve.' if ALLOW_CHANGES else 'say which allowlist entry would fix it.')
-                + (' I can also check whether the home services are up.' if any(t['name'] == 'service_status' for t in self.tools) else '')
+                + (' I can also check whether the home services are up.' if any(t.name == 'service_status' for t in self.tools) else '')
                 + '\n\n/new starts a fresh conversation\n/usage shows today\'s API spend'))
         if text == '/usage':
             left = self.ledger.remaining()
+            models = sorted(self.ledger.by_model.items(), key=lambda kv: -kv[1])
+            extra = ('\nBy model: ' + ', '.join(f'{m} ${usd:.3f}' for m, usd in models)) if len(models) > 1 else ''
             return self.tg.send(chat_id, f'Today: about ${DAILY_BUDGET - left:.2f} of the '
-                                         f'${DAILY_BUDGET:.2f} daily cap ({MODEL}, effort {EFFORT}).')
+                                         f'${DAILY_BUDGET:.2f} daily cap ({MODEL}, effort {EFFORT}).'
+                                + extra)
         conv = self.convs.setdefault(chat_id, Conversation())
         conv.chat_id, conv.uid = chat_id, uid
         if text == '/new':
@@ -904,14 +930,13 @@ class Bot:
                     failed = False
                     try:
                         reply = self.ask_claude(conv, who, text, progress)
-                    except anthropic.APIStatusError as e:
-                        log.error('Claude API error %s: %s', e.status_code, e.message)
+                    except providers.ProviderError as e:
+                        log.error('model API error (%s): %s', e.kind, e)
                         conv.messages, conv.context_tokens, failed = [], 0, True
-                        reply = f'The Claude API returned an error ({e.status_code}): {str(e.message)[:300]}'
-                    except anthropic.APIConnectionError as e:
-                        log.error('Claude API unreachable: %s', e)
-                        conv.messages, conv.context_tokens, failed = [], 0, True
-                        reply = 'I could not reach the Claude API. Is the internet up?'
+                        if e.status_code:
+                            reply = f'The model API returned an error ({e.status_code}): {str(e)[:300]}'
+                        else:
+                            reply = 'I could not reach the model API. Is the internet up?'
                     progress.done(failed)
             finally:
                 TURNS.release()
