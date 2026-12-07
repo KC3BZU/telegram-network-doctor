@@ -22,6 +22,7 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
+import pricing
 import providers
 import services
 import tools
@@ -81,10 +82,6 @@ HEALTH_ALERT_USERS = [int(x) for x in os.environ.get('HEALTH_ALERT_USERS', '').r
 
 USERS = parse_users(os.environ.get('TELEGRAM_ALLOWED_USERS', ''))
 
-# USD per million tokens: input, output. Cache writes 1.25x input, reads ~0.05x input.
-# Estimates for the daily cap only; the Anthropic Console has the real bill.
-PRICES = {'claude-opus-5-5': (4.0, 20.0), 'claude-sonnet-5-5': (2.0, 10.0),
-          'claude-haiku-5-5': (0.10, 0.50)}
 
 
 def network_notes():
@@ -309,6 +306,9 @@ class Progress:
 
 # ---------------------------------------------------------------- spend + audit
 
+TOKEN_FIELDS = ('input_tokens', 'output_tokens', 'cache_creation_input_tokens',
+                'cache_read_input_tokens')
+
 BUDGET_USED_UP = (f'The daily API budget (${DAILY_BUDGET:.2f}) is used up, or held by questions '
                   'still running. It resets at midnight.')
 
@@ -316,17 +316,24 @@ BUDGET_USED_UP = (f'The daily API budget (${DAILY_BUDGET:.2f}) is used up, or he
 class Ledger:
     """Today's spend. Each model request first reserves its worst case (reserve), which fails
     once spent + reserved reach the cap, and settles to the real cost when it ends (add or
-    release). So concurrent requests can overshoot the cap by at most one request."""
-    def __init__(self, clock=datetime.date.today):
+    release). So concurrent requests can overshoot the cap by at most one request (with its
+    fallback attempts, which are each charged at the rate of the model that ran them).
+    usage.jsonl gets one line per billed attempt: provider, the model that ran, tokens, USD."""
+    def __init__(self, clock=datetime.date.today, prices=None):
         self.lock, self.clock = threading.Lock(), clock
+        self.prices = prices or pricing.Prices()
         self.path = os.path.join(DATA, 'usage.jsonl')
         self.today, self.spent, self.reserved = self._day(), 0.0, 0.0
+        self.by_model = {}
         try:
             with open(self.path) as f:
                 for line in f:
                     r = json.loads(line)
                     if r.get('day') == self.today:
                         self.spent += r.get('usd', 0)
+                        if r.get('usd'):
+                            m = r.get('model', '?')
+                            self.by_model[m] = self.by_model.get(m, 0) + r['usd']
         except FileNotFoundError:
             pass
 
@@ -335,7 +342,7 @@ class Ledger:
 
     def _roll(self):  # call with the lock held
         if self._day() != self.today:
-            self.today, self.spent, self.reserved = self._day(), 0.0, 0.0
+            self.today, self.spent, self.reserved, self.by_model = self._day(), 0.0, 0.0, {}
 
     def remaining(self):
         with self.lock:
@@ -345,8 +352,9 @@ class Ledger:
     def reserve(self, input_tokens):
         """Hold the worst case for one request: all input written to cache, max_tokens out.
         Returns the amount held, or None if the budget is used up."""
-        pin, pout = PRICES.get(MODEL, PRICES['claude-opus-5-5'])
-        est = (input_tokens * pin * 1.25 + MAX_TOKENS * pout) / 1e6
+        rate = self.prices.rates.get(MODEL) or self.prices.ceiling()
+        est = (input_tokens * (rate.cache_write if rate.cache_write is not None else rate.input * 1.25)
+               + MAX_TOKENS * rate.output) / 1e6
         with self.lock:
             self._roll()
             if DAILY_BUDGET - self.spent - self.reserved <= 0:
@@ -358,21 +366,33 @@ class Ledger:
         with self.lock:
             self.reserved = max(0.0, self.reserved - held)  # 0 after a day rollover
 
-    def add(self, user, usage, held=0.0):
-        pin, pout = PRICES.get(MODEL, PRICES['claude-opus-5-5'])
-        u = {k: getattr(usage, k, 0) or 0 for k in
-             ('input_tokens', 'output_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens')}
-        usd = (u['input_tokens'] * pin + u['cache_creation_input_tokens'] * pin * 1.25
-               + u['cache_read_input_tokens'] * pin * 0.05 + u['output_tokens'] * pout) / 1e6
+    def add(self, user, turn, held=0.0, model=None):
+        """Settle one request: every attempt the providers.Turn reports is recorded and charged
+        at the rate of the model that ran it. Returns the USD."""
+        model = model or MODEL
+        recs, total = [], 0.0
+        for a in turn.attempts:
+            usd, how = self.prices.cost(a)
+            total += usd
+            rec = {'user': user, 'provider': a.provider, 'model': a.model}
+            if a.model != model:
+                rec['requested'] = model
+            rec.update(usd=round(usd, 5), **{k: getattr(a, k) for k in TOKEN_FIELDS})
+            if a.searches:
+                rec['searches'] = a.searches
+            if how != 'rate':
+                rec['priced'] = how
+            recs.append((usd, rec))
         with self.lock:
             self._roll()
             self.reserved = max(0.0, self.reserved - held)
-            self.spent += usd
-            rec = {'ts': time.time(), 'day': self.today, 'user': user, 'model': MODEL,
-                   'usd': round(usd, 5), **u}
             with open(self.path, 'a') as f:
-                f.write(json.dumps(rec) + '\n')
-        return usd
+                for usd, rec in recs:
+                    self.spent += usd
+                    if usd:
+                        self.by_model[rec['model']] = self.by_model.get(rec['model'], 0) + usd
+                    f.write(json.dumps({'ts': time.time(), 'day': self.today, **rec}) + '\n')
+        return total
 
 
 def audit(**rec):
@@ -499,6 +519,13 @@ class Conversation:
 
 class Bot:
     def __init__(self):
+        try:
+            if not pricing.Prices().known('anthropic', MODEL):
+                sys.exit(f'network-doctor: no price for {MODEL}, so DAILY_BUDGET_USD can\'t be enforced. '
+                         'Set MODEL_PRICES, e.g. MODEL_PRICES="model=1.25/10" (USD per million '
+                         'input/output tokens).')
+        except ValueError as e:   # a malformed MODEL_PRICES
+            sys.exit(f'network-doctor: {e}')
         self.tg = Telegram(secret('TELEGRAM_BOT_TOKEN'))
         self.provider = providers.AnthropicProvider(secret('ANTHROPIC_API_KEY'), fallbacks=FALLBACKS,
                                                     timeout=180)
@@ -550,7 +577,7 @@ class Bot:
             except BaseException:
                 self.ledger.release(held)
                 raise
-            usd = self.ledger.add(who, turn.usage, held)
+            usd = self.ledger.add(who, turn, held)
             u = turn.usage
             conv.context_tokens = u.input_tokens + u.cache_read_input_tokens + \
                 u.cache_creation_input_tokens
@@ -881,8 +908,11 @@ class Bot:
                 + '\n\n/new starts a fresh conversation\n/usage shows today\'s API spend'))
         if text == '/usage':
             left = self.ledger.remaining()
+            models = sorted(self.ledger.by_model.items(), key=lambda kv: -kv[1])
+            extra = ('\nBy model: ' + ', '.join(f'{m} ${usd:.3f}' for m, usd in models)) if len(models) > 1 else ''
             return self.tg.send(chat_id, f'Today: about ${DAILY_BUDGET - left:.2f} of the '
-                                         f'${DAILY_BUDGET:.2f} daily cap ({MODEL}, effort {EFFORT}).')
+                                         f'${DAILY_BUDGET:.2f} daily cap ({MODEL}, effort {EFFORT}).'
+                                + extra)
         conv = self.convs.setdefault(chat_id, Conversation())
         conv.chat_id, conv.uid = chat_id, uid
         if text == '/new':
