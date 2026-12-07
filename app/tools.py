@@ -20,6 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 import dns.edns
 import dns.exception
 import dns.message
+import dns.name
 import dns.query
 import dns.rcode
 import dns.rdatatype
@@ -62,6 +63,10 @@ PUBLIC_DNS = os.environ.get('PUBLIC_DNS', '1.1.1.1')
 _pihole_dns_setting = os.environ.get('PIHOLE_DNS', '')
 _lan_dns_setting = os.environ.get('LAN_DNS', '')
 _resolved = {}
+# Names that stay on the LAN: never sent to PUBLIC_DNS. LOCAL_DOMAINS adds your own suffixes.
+LOCAL_SUFFIXES = ('local', 'lan', 'home.arpa', 'internal', 'localhost')
+LOCAL_DOMAINS = tuple(d.strip().lower().strip('.') for d in
+                      re.split(r'[\s,]+', os.environ.get('LOCAL_DOMAINS', '')) if d.strip('. '))
 
 
 def pihole_dns():
@@ -109,6 +114,28 @@ def clean_domain(value, wild=False):
 def wild_regex(domain):
     """Pi-hole's own wildcard form (same as `pihole allow --wild`)."""
     return r'(\.|^)' + re.escape(domain).replace(r'\-', '-') + '$'
+
+
+def is_local_name(name):
+    """True for names the public resolver must not see: single-label names, .local, .lan,
+    .home.arpa, .internal, .localhost, anything under LOCAL_DOMAINS, and reverse-lookup names
+    (in-addr.arpa / ip6.arpa) of addresses that aren't public."""
+    n = str(name).strip().lower().rstrip('.')
+    if '.' not in n:
+        return True
+    for suffix in LOCAL_SUFFIXES + LOCAL_DOMAINS:
+        if n == suffix or n.endswith('.' + suffix):
+            return True
+    if n.endswith('.in-addr.arpa') or n.endswith('.ip6.arpa'):
+        try:
+            return not ipaddress.ip_address(dns.reversename.to_address(dns.name.from_text(n))).is_global
+        except Exception:
+            return True  # a partial reverse zone: can't tell, so keep it local
+    return False
+
+
+LOCAL_SKIP = ('skipped: a local or private name, so it was not sent to the public resolver '
+              '(see LOCAL_DOMAINS)')
 
 
 def stamp(t):
@@ -266,7 +293,10 @@ def dns_lookup(name, record_type='A'):
     out = {'name': name, 'type': rtype, 'pihole': _ask(pihole_dns(), name, rtype)}
     if lan_dns():
         out['lan resolver (unfiltered)'] = _ask(lan_dns(), name, rtype)
-    out['public resolver (unfiltered)'] = _ask(_server(PUBLIC_DNS), name, rtype)
+    if is_local_name(name):
+        out['public resolver (unfiltered)'] = {'result': LOCAL_SKIP}
+    else:
+        out['public resolver (unfiltered)'] = _ask(_server(PUBLIC_DNS), name, rtype)
     return out
 
 
@@ -451,9 +481,34 @@ def _public_ip(host):
     return good[0]
 
 
+def _cert_summary(cert):
+    """Issuer organisation (or CN) and expiry of a verified peer certificate."""
+    if not cert:
+        return {}
+    issuer = {k: v for rdn in cert.get('issuer', ()) for k, v in rdn}
+    out = {'issuer': (issuer.get('organizationName') or issuer.get('commonName') or '')[:80] or None}
+    if cert.get('notAfter'):
+        expires = ssl.cert_time_to_seconds(cert['notAfter'])
+        out['expires'] = time.strftime('%Y-%m-%d', time.gmtime(expires))
+        out['days_left'] = int((expires - time.time()) // 86400)
+    return out
+
+
+def _redirect(location, scheme, host):
+    """Where a redirect points: scheme and host only, never the path or query."""
+    t = urllib.parse.urlsplit(location.strip())
+    to_host = (t.hostname or host or '').lower()[:253]
+    to_scheme = t.scheme.lower() if t.scheme.lower() in ('http', 'https') else scheme
+    return {'scheme': to_scheme, 'host': to_host, 'same_host': to_host == host}
+
+
 def http_check(url):
     """Fetch URL's first response, resolving through public DNS (so Pi-hole is bypassed).
-    Shows whether the site itself answers. Public addresses only."""
+    Shows whether the site itself answers. Public addresses only.
+
+    The query string and fragment are dropped before anything else: they are not sent, logged
+    or returned. The result is diagnostic fields only (status, redirect host, TLS issuer and
+    expiry, timing), never raw header text."""
     if '://' not in url:
         url = 'https://' + url
     u = urllib.parse.urlsplit(url)
@@ -465,11 +520,19 @@ def http_check(url):
     except ValueError:
         pass
     host = clean_domain(u.hostname)
-    port = u.port or (443 if u.scheme == 'https' else 80)
+    if is_local_name(host):
+        raise ToolError(f'{host} is a local name; website_check only tests public sites and does '
+                        'not send local names to the public resolver')
+    try:
+        port = u.port or (443 if u.scheme == 'https' else 80)
+    except ValueError:
+        raise ToolError('bad port') from None
     if port not in (80, 443, 8080, 8443):
         raise ToolError('only ports 80, 443, 8080, 8443')
-    path = (u.path or '/') + (('?' + u.query) if u.query else '')
+    path = urllib.parse.quote(u.path or '/', safe="/%:@!$&'()*+,;=-._~")
     out = {'url': f'{u.scheme}://{host}:{port}{path}'}
+    if u.query or u.fragment:
+        out['query_removed'] = True
     t0 = time.monotonic()
     ip = _public_ip(host)
     out['ip_from_public_dns'] = ip
@@ -477,7 +540,7 @@ def http_check(url):
     try:
         sock = socket.create_connection((ip, port), timeout=8)
     except OSError as e:
-        out['result'] = f'TCP connect failed: {e}'
+        out['result'] = f'TCP connect failed: {e.strerror or type(e).__name__}'
         return out
     t2 = time.monotonic()
     try:
@@ -489,9 +552,9 @@ def http_check(url):
                 out['result'] = f'TLS certificate problem: {e.verify_message}'
                 return out
             except (ssl.SSLError, OSError) as e:
-                out['result'] = f'TLS handshake failed: {e}'
+                out['result'] = f'TLS handshake failed: {getattr(e, "reason", None) or type(e).__name__}'
                 return out
-            out['tls'] = sock.version()
+            out['tls'] = {'version': sock.version(), **_cert_summary(sock.getpeercert())}
         sock.settimeout(10)
         sock.sendall((f'GET {path} HTTP/1.1\r\nHost: {host}\r\n'
                       'User-Agent: Mozilla/5.0 telegram-network-doctor\r\n'
@@ -504,21 +567,30 @@ def http_check(url):
             buf += chunk
         t4 = time.monotonic()
     except OSError as e:
-        out['result'] = f'no HTTP response: {e}'
+        out['result'] = f'no HTTP response: {e.strerror or type(e).__name__}'
         return out
     finally:
         sock.close()
+    out['ms'] = {'dns': round((t1 - t0) * 1000), 'connect': round((t2 - t1) * 1000),
+                 'first_response': round((t4 - t2) * 1000)}
     head = buf.split(b'\r\n\r\n', 1)[0].decode('latin-1').split('\r\n')
-    out['status_line'] = head[0] if head and head[0] else '(empty response)'
+    m = re.match(r'^HTTP/(\d(?:\.\d)?) (\d{3})\b', head[0] if head else '')
+    if not m:
+        out['result'] = 'empty response' if not buf else 'not an HTTP response'
+        return out
+    out['http'], out['status'] = m.group(1), int(m.group(2))
+    out['result'] = f'HTTP {out["status"]}'
     hdrs = {}
     for line in head[1:]:
         k, _, v = line.partition(':')
         hdrs[k.strip().lower()] = v.strip()
-    for k in ('location', 'server', 'cf-ray', 'content-type'):
-        if k in hdrs:
-            out[k] = hdrs[k][:200]
-    out['ms'] = {'dns': round((t1 - t0) * 1000), 'connect': round((t2 - t1) * 1000),
-                 'first_response': round((t4 - t2) * 1000)}
+    if 300 <= out['status'] < 400 and hdrs.get('location'):
+        out['redirect'] = _redirect(hdrs['location'], u.scheme, host)
+    ctype = hdrs.get('content-type', '').split(';', 1)[0].strip().lower()
+    if re.match(r'^[a-z0-9.+-]{1,40}/[a-z0-9.+-]{1,60}$', ctype):
+        out['content_type'] = ctype
+    if 'cf-ray' in hdrs:
+        out['behind_cloudflare'] = True
     return out
 
 

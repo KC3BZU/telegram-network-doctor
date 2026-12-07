@@ -307,6 +307,7 @@ mounted at `/run/secrets/<name in lower case>`.
 | `PIHOLE_DNS` | `PIHOLE_URL`'s host | Where to send DNS queries for Pi-hole: `ip` or `ip:port`. |
 | `LAN_DNS` | | An unfiltered resolver to compare with, usually the router. Also used to name devices by reverse DNS. Empty = skip. |
 | `PUBLIC_DNS` | `1.1.1.1` | Public resolver for comparisons and `website_check`. |
+| `LOCAL_DOMAINS` | | Extra local DNS suffixes (comma-separated, e.g. `corp.example,home`) whose names are never sent to `PUBLIC_DNS`. |
 | `ALLOWLIST_CHANGES` | `1` | `0` = never propose Pi-hole changes; only name the fix. |
 | `NOTIFY_OTHERS` | `1` | Tell the other allowed users when someone applies or undoes a change. |
 | `MODEL` | `claude-sonnet-5-5` | `claude-opus-5-5` for the hardest puzzles, `claude-haiku-5-5` for the cheapest. |
@@ -341,8 +342,19 @@ Spend figures are estimates from token counts; the Anthropic Console has the rea
 
 To diagnose, the bot sends the question, domain names, device names and IP addresses from
 Pi-hole's query log, and your network notes to the Anthropic API. Anthropic doesn't train on
-API data by default. Telegram sees the chat. Nothing else leaves your network, and the
-container opens no ports (it long-polls Telegram).
+API data by default. Telegram sees the chat. Apart from the public resolver and website
+checks below, nothing else leaves your network, and the container opens no ports (it long-polls
+Telegram).
+
+The public resolver (`PUBLIC_DNS`, Cloudflare's 1.1.1.1 by default) receives the names that
+`dns_lookup` compares and that `website_check` resolves. It never receives local or private
+names: single-label names (`nas`), names under `.local`, `.lan`, `.home.arpa`, `.internal`,
+`.localhost` or any suffix in `LOCAL_DOMAINS`, and reverse-lookup names of private addresses.
+For those, `dns_lookup` asks only Pi-hole (and `LAN_DNS`) and says the public resolver was
+skipped, and `website_check` refuses. `website_check` drops a URL's query string and fragment
+before it connects, so they are not sent to the site, logged or shown to the model; it returns
+only the status, the redirect's scheme and host (no path or query), the TLS version, issuer and
+expiry, and timings, never raw response headers.
 
 The container log (`docker logs`) at the default `LOG_LEVEL=INFO` has tool names, how long
 each took, whether it worked and how big the result was, token counts and spend, the length

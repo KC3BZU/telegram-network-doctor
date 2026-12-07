@@ -211,6 +211,95 @@ def test_pihole_session_refuses_redirect(redirector, code):
 
 # ---------------------------------------------------------------- services file
 
+# ---------------------------------------------------------------- local names, website check
+
+@pytest.mark.parametrize('name,local', [
+    ('nas', True), ('printer.local', True), ('router.lan', True), ('tv.home.arpa', True),
+    ('db.internal', True), ('localhost', True), ('app.corp.example', True),
+    ('10.1.168.192.in-addr.arpa', True), ('1.0.0.10.in-addr.arpa.', True),
+    ('168.192.in-addr.arpa', True),
+    ('1.1.1.1.in-addr.arpa', False), ('example.com', False), ('lan.example.com', False),
+    ('www.example.org', False)])
+def test_is_local_name(monkeypatch, name, local):
+    monkeypatch.setattr(tools, 'LOCAL_DOMAINS', ('corp.example',))
+    assert tools.is_local_name(name) is local
+
+
+def test_dns_lookup_keeps_local_names_off_the_public_resolver(monkeypatch):
+    asked = []
+    monkeypatch.setattr(tools, '_ask', lambda server, name, rtype: asked.append(server) or {'rcode': 'NOERROR'})
+    monkeypatch.setattr(tools, 'pihole_dns', lambda: ('192.0.2.53', 53))
+    monkeypatch.setattr(tools, 'lan_dns', lambda: None)
+    r = tools.dns_lookup('nas.home.arpa')
+    assert asked == [('192.0.2.53', 53)]
+    assert 'not sent to the public resolver' in r['public resolver (unfiltered)']['result']
+    asked.clear()
+    tools.dns_lookup('example.com')
+    assert asked == [('192.0.2.53', 53), tools._server(tools.PUBLIC_DNS)]
+
+
+def test_website_check_refuses_local_names_before_any_lookup(monkeypatch):
+    monkeypatch.setattr(tools, '_public_ip', lambda h: pytest.fail('public DNS was asked'))
+    for url in ('http://nas.lan/admin', 'printer.local', 'https://grafana'):
+        with pytest.raises(tools.ToolError, match='local name'):
+            tools.http_check(url)
+
+
+@pytest.fixture
+def site(monkeypatch):
+    """A plain-HTTP site on localhost standing in for a public one; records request lines."""
+    lines = []
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            lines.append(self.requestline)
+            self.send_response(302)
+            self.send_header('Location', 'https://login.example.net/sso?session=s3cret&next=/x#frag')
+            self.send_header('Set-Cookie', 'sid=abcdef; HttpOnly')
+            self.send_header('Server', 'internal-build-4711')
+            self.send_header('CF-RAY', '8abc-LHR')
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.end_headers()
+
+    srv = HTTPServer(('127.0.0.1', 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    real = tools.socket.create_connection
+    monkeypatch.setattr(tools, '_public_ip', lambda host: '203.0.113.7')
+    monkeypatch.setattr(tools.socket, 'create_connection',
+                        lambda addr, timeout=None: real(('127.0.0.1', srv.server_port), timeout=timeout))
+    yield lines
+    srv.shutdown()
+
+
+def test_website_check_returns_diagnostic_fields_only(site):
+    r = tools.http_check('http://shop.example.com/cart?token=hunter2&email=a%40b.example#top')
+    assert site == ['GET /cart HTTP/1.1']
+    assert r['url'] == 'http://shop.example.com:80/cart' and r['query_removed'] is True
+    assert r['status'] == 302 and r['result'] == 'HTTP 302'
+    assert r['redirect'] == {'scheme': 'https', 'host': 'login.example.net', 'same_host': False}
+    assert r['content_type'] == 'text/html' and r['behind_cloudflare'] is True
+    assert set(r['ms']) == {'dns', 'connect', 'first_response'}
+    text = json.dumps(r)
+    for leak in ('hunter2', 'token', 'email', 'top', 's3cret', 'sso', 'frag', 'abcdef', '4711', '8abc'):
+        assert leak not in text
+
+
+def test_website_check_path_stays_one_request_line(site):
+    tools.http_check('http://shop.example.com/a b\r\nX-Evil: 1')  # urlsplit drops CR/LF
+    assert site == ['GET /a%20bX-Evil:%201 HTTP/1.1']
+
+
+def test_cert_summary():
+    cert = {'issuer': ((('countryName', 'US'),), (('organizationName', "Let's Encrypt"),), (('commonName', 'R11'),)),
+            'notAfter': 'Mar  1 12:00:00 2099 GMT'}
+    s = tools._cert_summary(cert)
+    assert s['issuer'] == "Let's Encrypt" and s['expires'] == '2099-03-01' and s['days_left'] > 0
+    assert tools._cert_summary({}) == {}
+
+
 def test_load_services(tmp_path):
     assert services.load_services(str(tmp_path / 'missing.yaml')) is None
     f = tmp_path / 'services.yaml'

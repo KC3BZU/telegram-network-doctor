@@ -4,6 +4,16 @@ All notable changes to Network Doctor (telegram-network-doctor). Versions follow
 [semantic versioning](https://semver.org); each release is a `vX.Y.Z` tag with images on GHCR
 and Docker Hub.
 
+## Unreleased
+
+- Local and private names (single-label, `.local`, `.lan`, `.home.arpa`, `.internal`,
+  `.localhost`, new `LOCAL_DOMAINS` suffixes, reverse names of private addresses) are no longer
+  sent to the public resolver: `dns_lookup` says it skipped it and `website_check` refuses.
+  `website_check` drops the URL's query string and fragment and returns diagnostic fields
+  (status, redirect scheme and host, TLS issuer and expiry, timings) instead of raw header
+  text; `status_line`, `location`, `server`, `cf-ray` and `content-type` are replaced by
+  `status`, `redirect`, `behind_cloudflare` and `content_type`. (part of #6)
+
 ## 0.2.0 (2026-12-06)
 
 Security and correctness fixes from a review of 0.1. Existing installs: read the changes below
