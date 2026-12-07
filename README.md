@@ -272,6 +272,10 @@ Some tools fail quietly by design. `HEALTH_WATCH=name:/path/to/health.json` (com
 watches JSON health files like `{"ok": false, "problems": ["..."], "ts": 1767225600}` and
 sends **one** Telegram message when one stays unhealthy for `HEALTH_ALERT_MINUTES`, and one
 more when it recovers. A file whose `ts` stops updating for 15 minutes counts as not running.
+Delivery is tracked per recipient in `health_watch.json` in the data volume: if Telegram doesn't
+accept a message for someone, only they get it retried (after 1, 2, 5 and 10 minutes, then every
+30, for up to 6 hours), also across restarts. The recovery message goes only to people who got the
+alert; anyone whose alert never arrived before the service recovered gets neither.
 [plex-ratingguard](https://github.com/KC3BZU/plex-ratingguard) writes such a file; mount its
 data volume read-only and point `HEALTH_WATCH` at `health.json`.
 

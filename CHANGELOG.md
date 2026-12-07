@@ -12,6 +12,10 @@ and Docker Hub.
   `partial: true` with a note when the cap was hit before the window was covered.
   `matching_rows` (rows that matched) is now separate from `groups_returned` (domain groups
   shown); `matching_queries` is gone. (#9)
+- Health watch: delivery of the alert and the recovery message is tracked per recipient. A
+  recipient Telegram didn't accept is retried with backoff (1 to 30 min, up to 6 hours, across
+  restarts) without repeating it to the others; the recovery message goes only to people who got
+  the alert. Existing `health_watch.json` files are read as before. (#10)
 
 ## 0.2.0 (2026-12-06)
 
