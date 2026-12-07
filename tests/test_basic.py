@@ -734,13 +734,12 @@ def test_users_and_prompt(env):
 
 def test_active_tools(env):
     bot = load_bot()
-    names = [t['name'] for t in bot.active_tools(False, False, False, True)]
+    names = [t.name for t in bot.active_tools(False, False, False, True)]
     assert 'service_status' not in names and 'container_status' not in names
     assert names[-1] == 'propose_allowlist_change'
     ro = bot.active_tools(True, False, False, False)
-    assert 'propose_allowlist_change' not in [t['name'] for t in ro]
-    assert 'cache_control' in ro[-1] and 'cache_control' not in bot.TOOL_DEFS[-1]
-    assert all('PLACEHOLDER' not in t['description'] for t in ro)
+    assert 'propose_allowlist_change' not in [t.name for t in ro]
+    assert all('PLACEHOLDER' not in t.description for t in ro)
 
 
 # ---------------------------------------------------------------- Pi-hole change approvals
@@ -924,7 +923,7 @@ def budget_bot(env, monkeypatch):
 
     def make(model):
         b = object.__new__(bot.Bot)
-        b.claude, b.system, b.tools = model, 'sys', []
+        b.provider, b.system, b.tools = bot.providers.AnthropicProvider(None, client=model), 'sys', []
         b.ledger = bot.Ledger(clock=lambda: day[0])
         return b
     return bot, make, day
@@ -963,8 +962,8 @@ def test_failed_request_releases_and_day_rollover_resets(budget_bot):
 
     def boom(**kw):
         raise RuntimeError('network down')
-    b.claude = BudgetModel()
-    b.claude.beta.messages.create = boom
+    b.provider.client = BudgetModel()
+    b.provider.client.beta.messages.create = boom
     with pytest.raises(RuntimeError):
         b.ask_claude(bot.Conversation(), 'Sam', 'hi')
     assert b.ledger.reserved == 0 and b.ledger.spent == 0
@@ -973,7 +972,7 @@ def test_failed_request_releases_and_day_rollover_resets(budget_bot):
     assert b.ledger.reserve(0) is None
     day[0] = datetime.date(2026, 12, 7)
     assert b.ledger.remaining() == bot.DAILY_BUDGET
-    b.claude = BudgetModel(answer=True)
+    b.provider.client = BudgetModel(answer=True)
     assert b.ask_claude(bot.Conversation(), 'Sam', 'hi') == 'done'
 
 
@@ -1007,7 +1006,8 @@ class FakeModel:
 
 def fake_bot(bot, model):
     b = object.__new__(bot.Bot)
-    b.claude, b.ledger, b.system, b.tools = model, bot.Ledger(), 'sys', []
+    b.provider = bot.providers.AnthropicProvider(None, client=model)
+    b.ledger, b.system, b.tools = bot.Ledger(), 'sys', []
     return b
 
 

@@ -11,6 +11,11 @@ and Docker Hub.
   seconds and Pi-hole entry comments, group `why_blocked`'s query rows, and cap long lists.
   Domain and device names stay. This changes what existing installs send; set
   `PROVIDER_DETAIL=full` for the previous behaviour. See the README's Privacy section. (#6)
+- Model calls now go through a small provider layer (`app/providers.py`) with Anthropic as the
+  only and default backend. Settings, caching, effort and server-side fallback are unchanged;
+  this prepares for OpenAI-compatible endpoints and Ollama (#12).
+- Tool arguments that aren't a JSON object are refused before any tool runs, and error replies
+  say "model API" rather than "Claude API".
 
 ## 0.3.0 (2026-12-06)
 

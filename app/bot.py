@@ -22,8 +22,7 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-import anthropic
-
+import providers
 import services
 import tools
 import watch
@@ -480,8 +479,7 @@ def active_tools(lan_dns, services_on, containers_on, allow_changes):
         t['description'] = t['description'].replace(
             'LAN_DNS_PLACEHOLDER', 'an unfiltered LAN resolver (usually the router) and ' if lan_dns else 'and '
         ).replace('SERVICE_NAMES', ', '.join(services.catalog()['services']) if services_on else '')
-        out.append(t)
-    out[-1] = {**out[-1], 'cache_control': {'type': 'ephemeral'}}  # caches tools + system prompt
+        out.append(providers.ToolDef(t['name'], t['description'], t['input_schema']))
     return out
 
 
@@ -502,8 +500,8 @@ class Conversation:
 class Bot:
     def __init__(self):
         self.tg = Telegram(secret('TELEGRAM_BOT_TOKEN'))
-        self.claude = anthropic.Anthropic(api_key=secret('ANTHROPIC_API_KEY'), max_retries=3,
-                                          timeout=180)
+        self.provider = providers.AnthropicProvider(secret('ANTHROPIC_API_KEY'), fallbacks=FALLBACKS,
+                                                    timeout=180)
         tools.configure(secret('PIHOLE_PASSWORD', required=False))
         try:
             lan = bool(tools.lan_dns())
@@ -516,7 +514,7 @@ class Bot:
         self.system = build_system_prompt(USERS, network_notes(), lan, svc_on, ctr_on, ALLOW_CHANGES,
                                           tools.PROVIDER_DETAIL)
         self.tools = active_tools(lan, svc_on, ctr_on, ALLOW_CHANGES)
-        log.info('tools: %s', ', '.join(t['name'] for t in self.tools))
+        log.info('tools: %s', ', '.join(t.name for t in self.tools))
         self.ledger = Ledger()
         self.convs = {}
         self.proposals = {}
@@ -534,45 +532,41 @@ class Bot:
             note = ' '.join(conv.notes) + '\n'
             conv.notes = []
         now = datetime.datetime.now().strftime('%a %Y-%m-%d %H:%M')
-        conv.messages.append({'role': 'user', 'content': [
-            {'type': 'text', 'text': f'[{now}, from {who}]\n{note}{text}'}]})
+        conv.messages.append({'role': 'user', 'text': f'[{now}, from {who}]\n{note}{text}'})
         conv.last = time.time()
-        extra = {}
-        if FALLBACKS and not MODEL.startswith('claude-haiku'):  # Haiku has no server-side fallback
-            extra = {'betas': ['server-side-fallback-2026-07-01'], 'fallbacks': FALLBACKS}
 
         for round_no in range(MAX_ROUNDS + 1):
             # ~3 characters per token, on the generous side
-            size = len(self.system) + len(json.dumps([self.tools, conv.messages], default=str))
+            size = len(self.system) + len(json.dumps([self.tools, conv.messages],
+                                                     default=lambda o: getattr(o, '__dict__', str(o))))
             held = self.ledger.reserve(size // 3)
             if held is None:
                 conv.messages, conv.context_tokens = [], 0
                 return BUDGET_USED_UP
             try:
-                resp = self.claude.beta.messages.create(
+                turn = self.provider.turn(
                     model=MODEL, max_tokens=MAX_TOKENS, system=self.system, tools=self.tools,
-                    messages=conv.messages, output_config={'effort': EFFORT},
-                    cache_control={'type': 'ephemeral'}, **extra)
+                    messages=conv.messages, effort=EFFORT, fallback=True, cache=True)
             except BaseException:
                 self.ledger.release(held)
                 raise
-            usd = self.ledger.add(who, resp.usage, held)
-            u = resp.usage
-            conv.context_tokens = (u.input_tokens or 0) + (u.cache_read_input_tokens or 0) + \
-                (u.cache_creation_input_tokens or 0)
-            log.info('claude round=%d stop=%s in=%s cache_r=%s cache_w=%s out=%s $%.4f',
-                     round_no, resp.stop_reason, u.input_tokens, u.cache_read_input_tokens,
+            usd = self.ledger.add(who, turn.usage, held)
+            u = turn.usage
+            conv.context_tokens = u.input_tokens + u.cache_read_input_tokens + \
+                u.cache_creation_input_tokens
+            log.info('model round=%d stop=%s in=%s cache_r=%s cache_w=%s out=%s $%.4f',
+                     round_no, turn.finish, u.input_tokens, u.cache_read_input_tokens,
                      u.cache_creation_input_tokens, u.output_tokens, usd)
-            conv.messages.append({'role': 'assistant', 'content': resp.content})
+            conv.messages.append(turn.message())
 
-            if resp.stop_reason == 'refusal':
+            if turn.finish == 'refusal':
                 conv.messages, conv.context_tokens = [], 0
-                return 'Claude declined to answer that one. Try rephrasing it.'
-            if resp.stop_reason == 'pause_turn':
+                return 'The model declined to answer that one. Try rephrasing it.'
+            if turn.finish == 'pause':
                 continue
-            calls = [b for b in resp.content if b.type == 'tool_use']
-            said = '\n\n'.join(b.text for b in resp.content if b.type == 'text').strip()
-            if resp.stop_reason != 'tool_use' or not calls:
+            calls = turn.tool_calls
+            said = turn.text
+            if turn.finish != 'tool_calls' or not calls:
                 log.info('reply: %d chars after %d rounds', len(said), round_no + 1)
                 log.debug('reply to %s: %s', who, said[:300].replace('\n', ' '))
                 return said or '(no answer)'
@@ -584,8 +578,8 @@ class Bot:
             def one(c):
                 if round_no >= MAX_ROUNDS:
                     return 'Tool budget for this question is used up. Answer now with what you know.', True
-                i = progress.start(c.name, c.input) if progress else None
-                content, err = self.run_tool(conv, who, c.name, c.input)
+                i = progress.start(c.name, c.args) if progress else None
+                content, err = self.run_tool(conv, who, c.name, c.args)
                 if progress:
                     progress.finish(i, not err)
                 return content, err
@@ -597,9 +591,8 @@ class Bot:
             for c in calls:
                 if c.id not in done:
                     done[c.id] = one(c)
-            results = [{'type': 'tool_result', 'tool_use_id': c.id, 'content': done[c.id][0],
-                        'is_error': done[c.id][1]} for c in calls]
-            conv.messages.append({'role': 'user', 'content': results})
+            conv.messages.append({'role': 'tool_results', 'results': [
+                providers.ToolResult(c.id, *done[c.id]) for c in calls]})
 
         conv.messages, conv.context_tokens = [], 0
         return 'I ran out of steps on that one. Ask again, maybe more specifically.'
@@ -607,6 +600,9 @@ class Bot:
     def run_tool(self, conv, who, name, args):
         log.debug('tool %s args %s', name, json.dumps(args)[:300])
         t0 = time.monotonic()
+        if not isinstance(args, dict):
+            log.info('tool %s bad arguments (not an object)', name)
+            return 'bad arguments: tool arguments must be a JSON object', True
         try:
             if name == 'propose_allowlist_change':
                 if not ALLOW_CHANGES:
@@ -881,7 +877,7 @@ class Bot:
                 'phone" or "is the network blocking example.com?". I check the Pi-hole and the '
                 'network, and if the Pi-hole is the problem I '
                 + ('can propose an allowlist fix for you to approve.' if ALLOW_CHANGES else 'say which allowlist entry would fix it.')
-                + (' I can also check whether the home services are up.' if any(t['name'] == 'service_status' for t in self.tools) else '')
+                + (' I can also check whether the home services are up.' if any(t.name == 'service_status' for t in self.tools) else '')
                 + '\n\n/new starts a fresh conversation\n/usage shows today\'s API spend'))
         if text == '/usage':
             left = self.ledger.remaining()
@@ -904,14 +900,13 @@ class Bot:
                     failed = False
                     try:
                         reply = self.ask_claude(conv, who, text, progress)
-                    except anthropic.APIStatusError as e:
-                        log.error('Claude API error %s: %s', e.status_code, e.message)
+                    except providers.ProviderError as e:
+                        log.error('model API error (%s): %s', e.kind, e)
                         conv.messages, conv.context_tokens, failed = [], 0, True
-                        reply = f'The Claude API returned an error ({e.status_code}): {str(e.message)[:300]}'
-                    except anthropic.APIConnectionError as e:
-                        log.error('Claude API unreachable: %s', e)
-                        conv.messages, conv.context_tokens, failed = [], 0, True
-                        reply = 'I could not reach the Claude API. Is the internet up?'
+                        if e.status_code:
+                            reply = f'The model API returned an error ({e.status_code}): {str(e)[:300]}'
+                        else:
+                            reply = 'I could not reach the model API. Is the internet up?'
                     progress.done(failed)
             finally:
                 TURNS.release()
