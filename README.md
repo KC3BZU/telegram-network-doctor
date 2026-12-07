@@ -62,7 +62,7 @@ The bot's tools, all read-only except the last:
 
 | Tool | What it does |
 |---|---|
-| `recent_queries` | Recent (blocked) Pi-hole queries grouped by domain, for one device or all. |
+| `recent_queries` | Recent (blocked) Pi-hole queries grouped by domain, for one device or all. Filters run inside Pi-hole and the log is paged (up to 10 pages of 1000 rows); the result says how much of the window was examined and flags `partial` when the cap was reached first. |
 | `why_blocked` | Which allow/deny entries and blocklist lines match a domain, plus its last 24 h of queries. |
 | `dns_lookup` | The same name through Pi-hole, an optional unfiltered LAN resolver (your router), and a public resolver. |
 | `website_check` | Does a public site answer? Resolved through public DNS, so Pi-hole is bypassed. Public addresses only. |
