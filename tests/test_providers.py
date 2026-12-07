@@ -52,7 +52,8 @@ def api_error(cls, status):
 @pytest.fixture
 def bot(tmp_path, monkeypatch):
     for k in list(os.environ):
-        if k.startswith(('TELEGRAM_', 'ANTHROPIC_', 'PIHOLE_', 'HEALTH_', 'NETWORK_')):
+        if k.startswith(('TELEGRAM_', 'ANTHROPIC_', 'PIHOLE_', 'HEALTH_', 'NETWORK_', 'MODEL',
+                         'LLM_', 'OPENAI_', 'AWS_', 'EFFORT')):
             monkeypatch.delenv(k)
     monkeypatch.setenv('DATA_DIR', str(tmp_path))
     monkeypatch.setenv('NETWORK_NOTES_FILE', str(tmp_path / 'none.md'))

@@ -58,8 +58,10 @@ def parse_users(value):
     return users
 
 
-MODEL = os.environ.get('MODEL', 'claude-sonnet-5-5')
-EFFORT = os.environ.get('EFFORT', 'medium')
+# anthropic (default), bedrock, openai, openai-compatible (LLM_BASE_URL) or ollama
+LLM_PROVIDER = os.environ.get('LLM_PROVIDER', 'anthropic').strip().lower() or 'anthropic'
+MODEL = (os.environ.get('LLM_MODEL') or os.environ.get('MODEL') or 'claude-sonnet-5-5').strip()
+EFFORT = os.environ.get('EFFORT', 'medium').strip()   # "" = don't send one
 DAILY_BUDGET = float(os.environ.get('DAILY_BUDGET_USD', '1.00'))
 MAX_ROUNDS = int(os.environ.get('MAX_TOOL_ROUNDS', '12'))
 MAX_TOKENS = 16000
@@ -151,16 +153,25 @@ log.setLevel(os.environ.get('LOG_LEVEL', 'INFO').strip().upper() or 'INFO')
 
 
 class Redact(logging.Filter):
-    """Keep the Telegram token out of every log line (it is part of the API URL)."""
-    def __init__(self, secret_value):
+    """Keep credentials out of every log line (the Telegram token is part of the API URL).
+    secrets: {value: label}; empty values are ignored."""
+    def __init__(self, secrets):
         super().__init__()
-        self.s = secret_value
+        self.s = {v: label for v, label in secrets.items() if v}
 
     def filter(self, record):
         msg = record.getMessage()
-        if self.s and self.s in msg:
-            record.msg, record.args = msg.replace(self.s, '<telegram-token>'), ()
+        hits = [v for v in self.s if v in msg]
+        if hits:
+            for v in hits:
+                msg = msg.replace(v, f'<{self.s[v]}>')
+            record.msg, record.args = msg, ()
         return True
+
+
+# Credentials the model providers may use, kept out of the logs with the Telegram token.
+PROVIDER_SECRETS = ('ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'LLM_API_KEY',
+                    'AWS_BEARER_TOKEN_BEDROCK', 'AWS_SECRET_ACCESS_KEY', 'AWS_SESSION_TOKEN')
 
 
 # ---------------------------------------------------------------- Telegram
@@ -352,9 +363,12 @@ class Ledger:
     def reserve(self, input_tokens):
         """Hold the worst case for one request: all input written to cache, max_tokens out.
         Returns the amount held, or None if the budget is used up."""
-        rate = self.prices.rates.get(MODEL) or self.prices.ceiling()
-        est = (input_tokens * (rate.cache_write if rate.cache_write is not None else rate.input * 1.25)
-               + MAX_TOKENS * rate.output) / 1e6
+        if LLM_PROVIDER in self.prices.free:
+            est = 0.0
+        else:
+            rate = self.prices.rate(MODEL) or self.prices.ceiling()
+            est = (input_tokens * (rate.cache_write if rate.cache_write is not None else rate.input * 1.25)
+                   + MAX_TOKENS * rate.output) / 1e6
         with self.lock:
             self._roll()
             if DAILY_BUDGET - self.spent - self.reserved <= 0:
@@ -517,18 +531,38 @@ class Conversation:
         return (time.time() - self.last > IDLE_RESET) or self.context_tokens > CONTEXT_RESET
 
 
+def start_provider():
+    """The model provider from the settings, and the prices to meter it with, after the checks
+    that would otherwise only fail on the first question."""
+    try:
+        p = providers.make(LLM_PROVIDER, lambda n: secret(n, required=False), timeout=180,
+                           fallbacks=FALLBACKS)
+        prices = pricing.Prices(free={p.name} if providers.free(p) else ())
+        priced = prices.known(p.name, MODEL)
+    except ValueError as e:   # a bad provider setting or a malformed MODEL_PRICES
+        sys.exit(f'network-doctor: {e}')
+    if p.name not in ('anthropic', 'bedrock') and MODEL.startswith('claude-'):
+        sys.exit(f'network-doctor: the model is {MODEL}, a Claude model, but LLM_PROVIDER is '
+                 f'{p.name}: set LLM_MODEL to one of its models')
+    if not priced:
+        sys.exit(f'network-doctor: no price for {MODEL}, so DAILY_BUDGET_USD can\'t be enforced. '
+                 'Set MODEL_PRICES, e.g. MODEL_PRICES="model=1.25/10" (USD per million '
+                 'input/output tokens).')
+    if hasattr(p, 'check_tools'):
+        try:
+            why = p.check_tools(MODEL)
+        except providers.ProviderError as e:   # down for now: questions will say so
+            log.warning('could not test tool calling on %s (%s)', p.name, e)
+            why = None
+        if why:
+            sys.exit(f'network-doctor: needs a model that calls tools: {why}')
+    return p, prices
+
+
 class Bot:
     def __init__(self):
-        try:
-            if not pricing.Prices().known('anthropic', MODEL):
-                sys.exit(f'network-doctor: no price for {MODEL}, so DAILY_BUDGET_USD can\'t be enforced. '
-                         'Set MODEL_PRICES, e.g. MODEL_PRICES="model=1.25/10" (USD per million '
-                         'input/output tokens).')
-        except ValueError as e:   # a malformed MODEL_PRICES
-            sys.exit(f'network-doctor: {e}')
+        self.provider, prices = start_provider()
         self.tg = Telegram(secret('TELEGRAM_BOT_TOKEN'))
-        self.provider = providers.AnthropicProvider(secret('ANTHROPIC_API_KEY'), fallbacks=FALLBACKS,
-                                                    timeout=180)
         tools.configure(secret('PIHOLE_PASSWORD', required=False))
         try:
             lan = bool(tools.lan_dns())
@@ -542,7 +576,7 @@ class Bot:
                                           tools.PROVIDER_DETAIL)
         self.tools = active_tools(lan, svc_on, ctr_on, ALLOW_CHANGES)
         log.info('tools: %s', ', '.join(t.name for t in self.tools))
-        self.ledger = Ledger()
+        self.ledger = Ledger(prices=prices)
         self.convs = {}
         self.proposals = {}
         self.plock = threading.Lock()
@@ -573,7 +607,7 @@ class Bot:
             try:
                 turn = self.provider.turn(
                     model=MODEL, max_tokens=MAX_TOKENS, system=self.system, tools=self.tools,
-                    messages=conv.messages, effort=EFFORT, fallback=True, cache=True)
+                    messages=conv.messages, effort=EFFORT or None, fallback=True, cache=True)
             except BaseException:
                 self.ledger.release(held)
                 raise
@@ -911,7 +945,7 @@ class Bot:
             models = sorted(self.ledger.by_model.items(), key=lambda kv: -kv[1])
             extra = ('\nBy model: ' + ', '.join(f'{m} ${usd:.3f}' for m, usd in models)) if len(models) > 1 else ''
             return self.tg.send(chat_id, f'Today: about ${DAILY_BUDGET - left:.2f} of the '
-                                         f'${DAILY_BUDGET:.2f} daily cap ({MODEL}, effort {EFFORT}).'
+                                         f'${DAILY_BUDGET:.2f} daily cap ({self.provider.name} {MODEL}, effort {EFFORT or "default"}).'
                                 + extra)
         conv = self.convs.setdefault(chat_id, Conversation())
         conv.chat_id, conv.uid = chat_id, uid
@@ -957,8 +991,8 @@ class Bot:
                 HEALTH_WATCH, HEALTH_ALERT_MINUTES, self.health_alert,
                 os.path.join(DATA, 'health_watch.json'))).start()
         me = self.tg.call('getMe')
-        log.info('running as @%s; model %s effort %s; budget $%.2f/day; allowed users: %s',
-                 me.get('username'), MODEL, EFFORT, DAILY_BUDGET,
+        log.info('running as @%s; %s model %s effort %s; budget $%.2f/day; allowed users: %s',
+                 me.get('username'), self.provider.name, MODEL, EFFORT or 'default', DAILY_BUDGET,
                  len(USERS) or 'NONE (enrollment: IDs of senders get logged)')
         try:
             st = tools.pihole_status()
@@ -997,8 +1031,9 @@ class Bot:
 
 def main():
     token = secret('TELEGRAM_BOT_TOKEN')
+    hidden = {secret(n, required=False): n.lower() for n in PROVIDER_SECRETS}
     for h in logging.getLogger().handlers:
-        h.addFilter(Redact(token))
+        h.addFilter(Redact({token: 'telegram-token', **hidden}))
     os.makedirs(DATA, exist_ok=True)
     Bot().run()
 

@@ -3,7 +3,9 @@
 Rates are USD per million tokens. A 5-minute cache write costs 1.25x input unless a rate says
 otherwise. These are estimates for the caps; the provider's console has the real bill.
 
-Built-in rates cover current Anthropic models. Any other model is priced with MODEL_PRICES:
+Built-in rates cover current Anthropic models, also as Amazon Bedrock names them
+(anthropic.claude-...; Bedrock's global endpoint bills the same rates; regional endpoints add
+10 percent, so price those with MODEL_PRICES). Any other model is priced with MODEL_PRICES:
   MODEL_PRICES="some-model=1.25/10,other=0.5/2/0.05"
   (input/output[/cache read[/cache write]], USD per million tokens)
 A model with no rate is "unpriced". Callers decide what that means: the bots refuse to start
@@ -90,8 +92,16 @@ class Prices:
         self.free = set(free)
         self._warned = set()
 
+    def rate(self, model):
+        """The rate for a model id, also as Amazon Bedrock spells it (anthropic.claude-...,
+        or with a global./us./eu. inference-profile prefix): an exact MODEL_PRICES entry wins."""
+        if model in self.rates:
+            return self.rates[model]
+        base = model.rpartition('anthropic.')[2] if 'anthropic.' in model else None
+        return self.rates.get(base) if base else None
+
     def known(self, provider, model):
-        return provider in self.free or model in self.rates
+        return provider in self.free or self.rate(model) is not None
 
     def ceiling(self):
         return max(self.rates.values(), key=lambda r: r.input + r.output)
@@ -101,7 +111,7 @@ class Prices:
         this model: charged at the highest known rate, and logged once)."""
         if u.provider in self.free:
             return 0.0, 'free'
-        rate, how = self.rates.get(u.model), 'rate'
+        rate, how = self.rate(u.model), 'rate'
         if rate is None:
             rate, how = self.ceiling(), 'ceiling'
             if u.model not in self._warned:

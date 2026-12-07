@@ -18,6 +18,16 @@ and Docker Hub.
   was priced at `MODEL`'s rate, so a request that server-side fallback handed to another model
   was priced wrongly and its declined attempt wasn't counted. Prices now cover every current
   Claude model, with per-model cache-read rates (#14).
+- New model providers (#13): Claude in Amazon Bedrock (`LLM_PROVIDER=bedrock`), OpenAI
+  (`openai`, Responses API), and any OpenAI-compatible server (`openai-compatible` with
+  `LLM_BASE_URL`, or the `ollama` preset). Anthropic stays the default and `MODEL` keeps
+  working; `LLM_MODEL` takes precedence. There is no failover between providers (#14). See
+  [Model providers](README.md#model-providers).
+- Startup refuses a provider that can't run the bot: a missing credential or region, a Claude
+  model left in place for another provider, or a local model that doesn't call tools. Models
+  on your own network cost nothing in the budget. `EFFORT=` (empty) sends no effort.
+- Provider credentials (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `LLM_API_KEY`, AWS secrets) are
+  now kept out of the logs along with the Telegram token.
 - New `MODEL_PRICES` setting for models outside the built-in table. A `MODEL` with no price
   stops startup with a message, since the budget couldn't be enforced (#14).
 - `usage.jsonl` records the provider, the model that ran and, after a fallback, the model that

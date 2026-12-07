@@ -35,7 +35,7 @@ the bot in Telegram, in their own words, and it:
 - **Optionally checks your self-hosted services**: "is Jellyfin down?" checks the app
   directly, through your reverse proxy, and its container, and spots a stuck proxy.
 
-It uses Claude (the Anthropic API) to reason over a fixed set of read-only tools.
+It uses Claude (the Anthropic API, or a [provider of your choice](#model-providers)) to reason over a fixed set of read-only tools.
 
 <table>
 <tr>
@@ -102,7 +102,8 @@ Chat commands: `/new` (fresh conversation), `/usage`, `/help`.
 
 - **Pi-hole v6** (it uses the v6 REST API), reachable from the container.
 - An **Anthropic API key** ([console.anthropic.com](https://console.anthropic.com)). Set a spend
-  limit there too.
+  limit there too. Or another model provider: Claude in Amazon Bedrock, OpenAI, or a local model
+  in Ollama or another OpenAI-compatible server ([Model providers](#model-providers)).
 - A **Telegram bot** from [@BotFather](https://t.me/BotFather). Give it the
   [logo](https://raw.githubusercontent.com/KC3BZU/telegram-network-doctor/main/assets/networkdoctor-logo.png)
   with BotFather's `/setuserpic` if you like.
@@ -137,6 +138,7 @@ Both carry the same multi-arch images; pulling a tag picks the right one for you
   An app password is best: you can revoke it without changing your login. (Pi-hole without a
   password: leave it empty.)
 - **Anthropic API key**: [console.anthropic.com](https://console.anthropic.com) > API keys.
+  (Or see [Model providers](#model-providers) for Bedrock, OpenAI and Ollama.)
 - **Who may use it**: Telegram numeric user IDs, from [@userinfobot](https://t.me/userinfobot).
   Or start with `TELEGRAM_ALLOWED_USERS` empty, have each person message the bot, and read
   their IDs from the log (`docker logs network-doctor | grep IGNORED`).
@@ -299,7 +301,10 @@ mounted at `/run/secrets/<name in lower case>`.
 
 | Credential | Required | |
 |---|---|---|
-| `ANTHROPIC_API_KEY` | yes | |
+| `ANTHROPIC_API_KEY` | with `anthropic` (default) | |
+| `OPENAI_API_KEY` | with `openai` | |
+| `LLM_API_KEY` | some `openai-compatible` servers | Also accepted in place of the two above. |
+| `AWS_BEARER_TOKEN_BEDROCK`, or `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` (+ `AWS_SESSION_TOKEN`) | with `bedrock` | A Bedrock API key, or IAM credentials. `AWS_PROFILE` also works. |
 | `TELEGRAM_BOT_TOKEN` | yes | From @BotFather. |
 | `PIHOLE_PASSWORD` | if Pi-hole has one | An app password is best. |
 
@@ -314,9 +319,12 @@ mounted at `/run/secrets/<name in lower case>`.
 | `LOCAL_DOMAINS` | | Extra local DNS suffixes (comma-separated, e.g. `corp.example,home`) whose names are never sent to `PUBLIC_DNS`. |
 | `ALLOWLIST_CHANGES` | `1` | `0` = never propose Pi-hole changes; only name the fix. |
 | `NOTIFY_OTHERS` | `1` | Tell the other allowed users when someone applies or undoes a change. |
-| `MODEL` | `claude-sonnet-5-5` | `claude-opus-5-5` for the hardest puzzles, `claude-haiku-5-5` for the cheapest. |
-| `EFFORT` | `medium` | `low`, `medium` or `high`. |
-| `FALLBACKS` | `default` | Server-side model fallback when the model is overloaded. Empty = off. |
+| `LLM_PROVIDER` | `anthropic` | `anthropic`, `bedrock`, `openai`, `openai-compatible` or `ollama` ([Model providers](#model-providers)). |
+| `LLM_MODEL` (or `MODEL`) | `claude-sonnet-5-5` | `claude-opus-5-5` for the hardest puzzles, `claude-haiku-5-5` for the cheapest. Another provider's model name with another provider. |
+| `LLM_BASE_URL` | `http://ollama:11434/v1` for `ollama` | Server address for `openai-compatible` (required) and `ollama`. |
+| `AWS_REGION` | | Bedrock region, e.g. `us-east-1`. |
+| `EFFORT` | `medium` | `low`, `medium` or `high`. Empty = don't send one (OpenAI models without reasoning). Ignored by OpenAI-compatible servers. |
+| `FALLBACKS` | `default` | Server-side model fallback when the model is overloaded (Claude API only; it stays within Anthropic). Empty = off. |
 | `DAILY_BUDGET_USD` | `1.00` | Estimated daily spend cap, checked before every model request. |
 | `MODEL_PRICES` | | Prices for models not in the built-in table, e.g. `my-model=1.25/10` (USD per million input/output tokens; optional third and fourth values for cache reads and writes). Comma-separated. A configured `MODEL` with no price stops startup. |
 | `MAX_TOOL_ROUNDS` | `12` | Tool rounds per question before it must answer. |
@@ -349,10 +357,53 @@ rate of the model that ran it, and `/usage` splits the day by model. A fallback 
 known price is charged at the highest known rate and logged. The Anthropic Console has the
 real bill.
 
+### Model providers
+
+Anthropic is the default and the most tested. The bot never fails over from one provider to
+another, so questions and check results only go where `LLM_PROVIDER` says.
+
+| `LLM_PROVIDER` | Spend |
+|---|---|
+| `anthropic` | built-in prices |
+| `bedrock` (Claude in Amazon Bedrock) | built-in Claude prices for the global endpoint; regional endpoints cost 10% more, so set `MODEL_PRICES` |
+| `openai` (Responses API) | set `MODEL_PRICES` |
+| `openai-compatible` (vLLM, LM Studio, llama.cpp, OpenRouter, ...) | free on your own network, else set `MODEL_PRICES` |
+| `ollama` | free |
+
+- On Bedrock the Claude names work as they are (`claude-sonnet-5-5` is sent as
+  `anthropic.claude-sonnet-5-5`). Server-side fallback is a Claude API feature and is off there.
+- The bot needs a model that calls tools. With `openai-compatible` and `ollama` it asks the
+  model to call a test tool at startup and refuses to start if it doesn't, or if `LLM_MODEL` is
+  still a Claude model. A server that can't be reached is only logged.
+- A server counts as on your own network when its address is a private or loopback IP, a
+  Docker service name, or ends in `.local`, `.lan`, `.internal` or `.home.arpa`. Free models
+  still have `MAX_TOOL_ROUNDS` and the per-request token limit.
+- With a local model nothing the bot learns leaves your network except the Telegram chat and
+  the public DNS and website checks. Small models make weaker diagnoses than Claude.
+
+Ollama on the same Docker network (no cloud key needed):
+
+```yaml
+    environment:
+      LLM_PROVIDER: ollama
+      LLM_BASE_URL: http://ollama:11434/v1
+      LLM_MODEL: qwen3:14b
+```
+
+Claude in Amazon Bedrock with a Bedrock API key (in `.env`):
+
+```sh
+LLM_PROVIDER=bedrock
+AWS_REGION=us-east-1
+AWS_BEARER_TOKEN_BEDROCK=        # Bedrock console > API keys
+```
+
 ## Privacy
 
 To diagnose, the bot sends the question, your network notes, and the results of the checks it
-runs to the Anthropic API. Anthropic doesn't train on API data by default. Telegram sees the
+runs to the model provider: the Anthropic API by default (Anthropic doesn't train on API data
+by default), or the one you set ([Model providers](#model-providers)); with a local model they
+stay on your network. Telegram sees the
 chat. Apart from the public resolver and website checks below, nothing else leaves your
 network, and the container opens no ports (it long-polls Telegram).
 
