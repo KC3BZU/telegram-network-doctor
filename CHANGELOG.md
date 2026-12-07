@@ -4,7 +4,7 @@ All notable changes to Network Doctor (telegram-network-doctor). Versions follow
 [semantic versioning](https://semver.org); each release is a `vX.Y.Z` tag with images on GHCR
 and Docker Hub.
 
-## Unreleased
+## 0.3.0 (2026-12-06)
 
 - Local and private names (single-label, `.local`, `.lan`, `.home.arpa`, `.internal`,
   `.localhost`, new `LOCAL_DOMAINS` suffixes, reverse names of private addresses) are no longer
