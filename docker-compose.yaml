@@ -13,6 +13,8 @@ services:
       # PIHOLE_DNS: 192.168.1.5         # where to send DNS queries; default: PIHOLE_URL's host
       # LAN_DNS: 192.168.1.1            # optional unfiltered resolver to compare with (your router)
       MODEL: claude-sonnet-5-5          # or claude-opus-5-5 / claude-haiku-5-5
+      # LLM_PROVIDER: ollama            # or bedrock / openai / openai-compatible (README: Model providers)
+      # LLM_BASE_URL: http://ollama:11434/v1
       DAILY_BUDGET_USD: "1.00"          # the bot stops answering for the day past this (estimate)
       ALLOWLIST_CHANGES: "1"            # 0 = never offer Pi-hole changes, only explain
     volumes:
