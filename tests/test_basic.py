@@ -1,9 +1,11 @@
 """Offline tests: no Telegram or Anthropic calls; Pi-hole is a local fake HTTP server."""
 import datetime
 import importlib
+import ipaddress
 import json
 import logging
 import os
+import re
 import sys
 import threading
 import time
@@ -135,6 +137,10 @@ class FakePiHole(BaseHTTPRequestHandler):
             return self._send(200, {'groups': self.groups})
         if self.path.startswith('/api/queries'):
             return self._send(200, self._queries())
+        if self.path.startswith('/api/search/'):
+            return self._send(200, {'search': {'domains': [], 'gravity': [
+                {'type': 'block', 'domain': self.path.split('?')[0].rsplit('/', 1)[1], 'enabled': True,
+                 'address': 'https://lists.example.net/ads.txt', 'comment': 'ads'}]}})
         self._send(404, {})
 
     def _queries(self):
@@ -1029,9 +1035,214 @@ def test_info_logs_have_no_content(env, monkeypatch, caplog):
     assert not [s for s in SENSITIVE if s in text], text
 
 
-def test_debug_logs_have_content(env, monkeypatch, caplog):
+@pytest.mark.parametrize('detail', ['minimal', 'full'])
+def test_debug_logs_have_content(env, monkeypatch, caplog, detail):
     monkeypatch.setenv('LOG_LEVEL', 'debug')
+    monkeypatch.setattr(tools, 'PROVIDER_DETAIL', detail)
     bot = load_bot()
     caplog.set_level(logging.DEBUG)
     run_tool_turn(bot, monkeypatch)
-    assert all(s in caplog.text for s in SENSITIVE), caplog.text
+    # DEBUG shows what the model was given: in minimal mode the address is already an alias
+    expected = SENSITIVE if detail == 'full' else tuple(s for s in SENSITIVE if s != '192.0.2.44')
+    assert all(s in caplog.text for s in expected), caplog.text
+    assert (detail == 'full') == ('192.0.2.44' in caplog.text)
+
+
+# ---------------------------------------------------------------- what the model provider sees
+
+_IPISH = re.compile(r'[0-9A-Fa-f:.]{2,}')
+
+
+def ips_in(value):
+    """Every IPv4/IPv6 address (also ip:port) anywhere in a JSON-able value."""
+    found = set()
+    for tok in _IPISH.findall(json.dumps(value)):
+        for cand in (tok.strip('.:'), tok.strip('.:').rpartition(':')[0]):
+            try:
+                found.add(str(ipaddress.ip_address(cand)))
+            except ValueError:
+                pass
+    return found
+
+
+SECONDS = re.compile(r'\d:\d\d:\d\d')
+
+
+@pytest.fixture
+def infra(monkeypatch):
+    """The operator's configured resolvers: Pi-hole at 192.168.1.2, the router at 192.168.1.1."""
+    monkeypatch.setattr(tools, '_resolved', {})
+    monkeypatch.setattr(tools, '_pihole_dns_setting', '192.168.1.2')
+    monkeypatch.setattr(tools, '_lan_dns_setting', '192.168.1.1:5353')
+    monkeypatch.setattr(tools, 'PIHOLE_API', 'http://192.168.1.2/api')
+    monkeypatch.setattr(tools, 'PUBLIC_DNS', '1.1.1.1')
+    monkeypatch.setattr(tools, 'PROVIDER_DETAIL', 'minimal')
+
+
+def test_scrub_text_keeps_domains_and_rounds_times(infra):
+    a = tools.Aliases()
+    s = tools.scrub_text(
+        'cafe.example.com v1.2 TLSv1.3 at 2026-12-06 10:05:07 from 192.168.1.40 '
+        '[fe80::1c2b:3cff:fe4d:5e6f%en0] 2001:db8::7 mac aa:bb:cc:dd:ee:ff / AA-BB-CC-DD-EE-01 '
+        'via 192.168.1.1:5353 and 192.168.1.2, answer 0.0.0.0 and :: from 8.8.4.4. '
+        'started 2026-12-06T10:00:00.123Z', a)
+    assert 'cafe.example.com v1.2 TLSv1.3 at 2026-12-06 10:05 from device-1' in s
+    assert '[device-2]' in s and 'device-3' in s and s.count('[mac]') == 2
+    assert 'via lan-dns:5353 and pihole,' in s and 'answer 0.0.0.0 and ::' in s
+    assert 'from public-1.' in s and 'T10:00Z' in s
+    assert ips_in(s) <= tools.KEEP_IPS
+    assert tools.scrub_text('again 192.168.1.40', a) == 'again device-1'   # stable
+    assert a.ip('device-1') == '192.168.1.40' and a.ip('pihole') is None   # roles don't map back
+
+
+def test_minimal_recent_queries(query_pihole, infra):
+    now = time.time()
+    query_log(now - 30, 4, domain='shop.example.com', status='GRAVITY',
+              client={'ip': '192.168.1.40', 'name': 'robins-iphone'})
+    query_log(now - 20, 3, domain='shop.example.com', status='GRAVITY', client={'ip': '192.168.1.77'})
+    query_log(now - 10, 2, domain='cdn.example.net', status='GRAVITY',
+              client={'ip': '2001:db8::77', 'name': None})
+    for i in range(45):
+        query_log(now - 100 - i, 1, domain=f'ads{i}.example.org', status='GRAVITY',
+                  client={'ip': f'192.168.1.{100 + i}'})
+    raw = tools.recent_queries(minutes=10)
+    a = tools.Aliases()
+    m = tools.minimize('recent_queries', raw, a)
+    assert ips_in(raw) and ips_in(m) <= tools.KEEP_IPS
+    assert not SECONDS.search(json.dumps(m)) and SECONDS.search(json.dumps(raw))
+    shop = next(g for g in m['domains'] if g['domain'] == 'shop.example.com')
+    assert shop['count'] == 7 and 'robins-iphone' in shop['clients']   # names stay
+    alias = next(c for c in shop['clients'] if c != 'robins-iphone')
+    assert re.fullmatch(r'device-\d+', alias)
+    assert len(m['domains']) == tools.MIN_GROUPS == m['groups_returned']
+    assert m['groups_total'] == 47 and m['matching_rows'] == 54 and 'filter by' in m['note']
+    # the same address keeps its alias in a later call, and the alias filters on that device
+    m2 = tools.minimize('recent_queries', tools.recent_queries(
+        **tools.unalias_args({'minutes': 10, 'client': alias}, a)), a)
+    assert m2['filter_client'] == alias and m2['matching_rows'] == 3
+    assert [g['clients'] for g in m2['domains']] == [[alias]]
+    assert tools.minimize('recent_queries', raw, a, 'full') is raw
+
+
+def fake_pihole_reads(monkeypatch, routes):
+    monkeypatch.setattr(tools, 'pihole', lambda method, path, body=None, params=None: next(
+        v for k, v in routes.items() if path.startswith(k)))
+
+
+def test_minimal_why_blocked(monkeypatch, infra):
+    now = time.time()
+    monkeypatch.setattr(tools, 'device_name', lambda ip: {'192.168.1.40': 'robins-iphone'}.get(ip))
+    fake_pihole_reads(monkeypatch, {
+        '/search/': {'search': {
+            'domains': [{'type': 'deny', 'kind': 'exact', 'domain': 'shop.example.com', 'enabled': True,
+                         'comment': 'Sam: Robin spends too much here'}],
+            'gravity': [{'type': 'block', 'domain': 'shop.example.com', 'enabled': True,
+                         'address': 'https://user:pw@lists.example.net/ads.txt?token=s3cret',
+                         'comment': 'private list from 192.168.1.9'}]}},
+        '/queries': {'queries': [
+            {'time': now - i * 61, 'type': 'A', 'domain': 'shop.example.com', 'status': 'DENYLIST',
+             'cname': None, 'reply': {'type': 'IP'},
+             'client': {'ip': ['192.168.1.40', '192.168.1.77', 'fd00::5'][i % 3], 'name': None}}
+            for i in range(6)]}})
+    raw = tools.why_blocked('shop.example.com')
+    m = tools.minimize('why_blocked', raw, tools.Aliases())
+    text = json.dumps(m)
+    assert ips_in(raw) and ips_in(m) <= tools.KEEP_IPS and not SECONDS.search(text)
+    for gone in ('Robin spends', 'private list', 's3cret', 'token', 'pw@', 'client_ip', 'reply'):
+        assert gone not in text
+    assert m['blocklist_entries_matching'][0]['adlist'] == 'https://lists.example.net/ads.txt'
+    assert m['allow_or_deny_entries_matching'][0]['entry'] == 'shop.example.com'
+    q = m['queries_last_24h']
+    assert m['queries_last_24h_rows'] == 6 and len(q) == 1 and q[0]['count'] == 6
+    assert q[0]['domain'] == 'shop.example.com' and q[0]['status'] == 'DENYLIST'
+    assert q[0]['clients'] == ['device-1', 'device-2', 'robins-iphone']
+
+
+def test_minimal_list_devices(monkeypatch, infra):
+    devs = [{'ips': [{'ip': f'192.168.1.{10 + i}', 'name': f'host{i}' if i % 2 else None},
+                     {'ip': f'2001:db8::{i + 1:x}', 'name': None}],
+             'macVendor': 'Apple, Inc.', 'hwaddr': f'aa:bb:cc:dd:ee:{i:02x}',
+             'lastQuery': 1765000000 + i, 'numQueries': 10 + i} for i in range(35)]
+    fake_pihole_reads(monkeypatch, {'/network/devices': {'devices': devs}})
+    monkeypatch.setattr(tools, 'device_name', lambda ip: None)
+    raw = tools.list_devices()
+    a = tools.Aliases()
+    m = tools.minimize('list_devices', raw, a)
+    assert ips_in(raw) and ips_in(m) <= tools.KEEP_IPS and not SECONDS.search(json.dumps(m))
+    assert len(m['devices']) == tools.MIN_DEVICES and m['devices_total'] == 35
+    first = m['devices'][0]                         # newest first: i = 34, no name
+    assert set(first) == {'names', 'addresses', 'vendor', 'last_query', 'queries'}
+    assert first['names'] == [] and first['vendor'] == 'Apple, Inc.'
+    assert all(re.fullmatch(r'device-\d+', x) for x in first['addresses'])
+    assert m['devices'][1]['names'] == ['host33']
+    assert a.ip(first['addresses'][0]) == '192.168.1.44'
+    assert tools.minimize('list_devices', raw, a) == m   # same aliases the second time
+
+
+def test_minimal_dns_lookup(infra):
+    raw = {'name': 'shop.example.com', 'type': 'A',
+           'pihole': {'server': '192.168.1.2', 'rcode': 'NOERROR', 'ms': 3,
+                      'answers': ['shop.example.com. A 0.0.0.0'], 'looks_blocked': True},
+           'lan resolver (unfiltered)': {'server': '192.168.1.1:5353', 'rcode': 'NOERROR', 'ms': 9,
+                                         'answers': ['shop.example.com. CNAME shop.cdn.example.net.',
+                                                     'shop.cdn.example.net. A 93.184.216.34',
+                                                     'shop.cdn.example.net. AAAA 2606:2800:220:1:248:1893:25c8:1946']},
+           'public resolver (unfiltered)': {'server': '1.1.1.1', 'rcode': 'NOERROR', 'ms': 12,
+                                            'answers': ['shop.cdn.example.net. A 93.184.216.34',
+                                                        'nas.example.net. A 192.168.1.9']}}
+    m = tools.minimize('dns_lookup', raw, tools.Aliases())
+    assert ips_in(m) == {'0.0.0.0'}
+    assert m['pihole']['server'] == 'pihole' and m['pihole']['looks_blocked'] is True
+    assert m['lan resolver (unfiltered)']['server'] == 'lan-dns:5353'
+    assert m['public resolver (unfiltered)']['server'] == 'public-dns'
+    lan, pub = m['lan resolver (unfiltered)']['answers'], m['public resolver (unfiltered)']['answers']
+    assert lan[0] == 'shop.example.com. CNAME shop.cdn.example.net.'
+    assert lan[1] == pub[0] == 'shop.cdn.example.net. A public-1'      # same address, same alias
+    assert lan[2].endswith('AAAA public-2') and pub[1] == 'nas.example.net. A device-1'
+    assert tools.minimize('dns_lookup', raw, tools.Aliases(), 'full') is raw
+
+
+class RecordingModel(FakeModel):
+    def __init__(self, *responses):
+        super().__init__(*responses)
+        self.sent = []
+
+    def create(self, **kw):
+        self.sent.append(json.dumps(kw['messages'], default=lambda o: vars(o)))
+        return super().create(**kw)
+
+
+def tool_call(id, name, **input):
+    return {'type': 'tool_use', 'id': id, 'name': name, 'input': input}
+
+
+@pytest.mark.parametrize('detail', ['minimal', 'full'])
+def test_tool_turn_gives_the_model_domains_not_addresses(env, query_pihole, infra, monkeypatch, detail):
+    """End to end with the real query tools: "the shop app won't load on Robin's phone"."""
+    monkeypatch.setattr(tools, 'PROVIDER_DETAIL', detail)
+    bot = load_bot()
+    now = time.time()
+    query_log(now - 40, 3, domain='api.shop.example.com', status='GRAVITY',
+              client={'ip': '192.168.1.40', 'name': 'robins-iphone'})
+    query_log(now - 20, 2, domain='img.shop.example.com', status='GRAVITY',
+              client={'ip': '192.168.1.77', 'name': None})
+    query_log(now - 1, 50, domain='ok.example.com', client={'ip': '192.168.1.40', 'name': 'robins-iphone'})
+    model = RecordingModel(
+        ('tool_use', [tool_call('t1', 'recent_queries', minutes=10),
+                      tool_call('t2', 'why_blocked', domain='api.shop.example.com')]),
+        ('tool_use', [tool_call('t3', 'recent_queries', minutes=10,
+                                client='device-1' if detail == 'minimal' else '192.168.1.77')]),
+        ('end_turn', [{'type': 'text', 'text': 'api.shop.example.com is on a blocklist.'}]))
+    reply = fake_bot(bot, model).ask_claude(bot.Conversation(), 'Robin', 'the shop app is broken')
+    assert reply == 'api.shop.example.com is on a blocklist.'
+    first, second = model.sent[1], model.sent[2][len(model.sent[1]) - 1:]
+    for needed in ('api.shop.example.com', 'img.shop.example.com', 'robins-iphone', 'GRAVITY'):
+        assert needed in first
+    if detail == 'full':
+        assert {'192.168.1.40', '192.168.1.77'} <= ips_in(first) and SECONDS.search(first)
+        assert '192.168.1.77' in second
+    else:
+        assert ips_in(model.sent[2]) <= tools.KEEP_IPS and not SECONDS.search(model.sent[2])
+        assert 'device-1' in first and 'PROVIDER' not in first
+        # the alias the model passed back found the right device's queries
+        assert 'img.shop.example.com' in second and 'api.shop.example.com' not in second

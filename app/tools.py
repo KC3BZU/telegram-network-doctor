@@ -671,3 +671,199 @@ def allowlist_remove(domain, wild):
     entry = wild_regex(domain) if wild else domain
     pihole('DELETE', f'/domains/allow/{kind}/' + urllib.parse.quote(entry, safe=''))
     return entry
+
+
+# ---------------------------------------------------------------- what the model provider sees
+#
+# Every read tool's result goes through minimize() before it is sent to the model (bot.run_tool),
+# so this is the one place that decides what leaves the house. PROVIDER_DETAIL=full sends results
+# unchanged; minimal (the default) keeps what diagnosis needs (domain names, device names, block
+# status, counts, resolver answers' shape) and replaces or drops the rest:
+#   - IP addresses become stable aliases for the conversation: device-N for a LAN or other
+#     non-public address, public-N for an internet address, and a role name (pihole, pihole-dns,
+#     lan-dns, public-dns) for the resolvers the operator configured. 0.0.0.0, ::, 127.0.0.1
+#     and ::1 stay: they are Pi-hole's block answers and identify nothing.
+#   - MAC addresses become [mac]. Times lose their seconds (to the minute).
+#   - Pi-hole comments on allow/deny entries and blocklists are dropped; blocklist URLs lose
+#     their query string and user info. why_blocked's raw query rows are grouped like
+#     recent_queries. Long lists are capped, with the total count.
+
+PROVIDER_DETAILS = ('minimal', 'full')
+PROVIDER_DETAIL = os.environ.get('PROVIDER_DETAIL', 'minimal').strip().lower() or 'minimal'
+MIN_GROUPS = 40        # recent_queries domain groups
+MIN_CLIENTS = 5        # device names listed per group
+MIN_DEVICES = 30       # list_devices
+MIN_ALLOW = 100        # list_allowlist
+KEEP_IPS = {'0.0.0.0', '::', '127.0.0.1', '::1'}
+
+_ADDR = re.compile(r'(?<![\w%])[0-9A-Fa-f:.]{2,}(?:%[\w.-]+)?(?![\w])')
+_MAC = re.compile(r'(?<![\w:-])[0-9A-Fa-f]{2}(?:([:-])[0-9A-Fa-f]{2})(?:\1[0-9A-Fa-f]{2}){4}(?![\w:-])')
+_SECONDS = re.compile(r'(?<![\d:])(\d{1,2}:\d{2}):\d{2}(?:\.\d+)?(?![\d:])')
+
+
+def _literal_ip(value):
+    """The IP in a configured 'ip', 'ip:port' or '[ip]:port' setting, without resolving names."""
+    value = (value or '').strip()
+    m = re.match(r'^\[(.+)\](?::\d+)?$', value)
+    host = m.group(1) if m else (value.split(':')[0] if value.count(':') == 1 else value)
+    try:
+        return str(ipaddress.ip_address(host))
+    except ValueError:
+        return None
+
+
+def _infrastructure():
+    """{ip: role} for the resolvers and Pi-hole the operator configured. Uses addresses already
+    resolved (by a lookup) or written as literal IPs; never resolves anything itself."""
+    roles = {}
+    cands = [('public-dns', _literal_ip(PUBLIC_DNS)),
+             ('lan-dns', (_resolved.get('lan') or (None,))[0] or _literal_ip(_lan_dns_setting)),
+             ('pihole-dns', (_resolved.get('pihole') or (None,))[0] or _literal_ip(_pihole_dns_setting)),
+             ('pihole', _literal_ip(urllib.parse.urlsplit(PIHOLE_API).hostname or ''))]
+    for role, ip in cands:
+        if ip:
+            roles.setdefault(str(ipaddress.ip_address(ip)), role)
+    if len({r for r in roles.values() if r.startswith('pihole')}) == 1:  # one Pi-hole address
+        roles = {ip: 'pihole' if r.startswith('pihole') else r for ip, r in roles.items()}
+    return roles
+
+
+class Aliases:
+    """IP <-> alias for one conversation, so the model can say 'device-3 asked for X 5 times' and
+    pass device-3 back as a tool argument. Thread-safe: read tools run side by side."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.by_ip, self.by_alias, self.counts = {}, {}, {}
+
+    def alias(self, ip):
+        ip = str(ip)
+        if ip in KEEP_IPS:
+            return ip
+        with self.lock:
+            if ip not in self.by_ip:
+                label = _infrastructure().get(ip)
+                if not label:
+                    kind = 'public' if ipaddress.ip_address(ip).is_global else 'device'
+                    self.counts[kind] = self.counts.get(kind, 0) + 1
+                    label = f'{kind}-{self.counts[kind]}'
+                    self.by_alias[label] = ip  # only device-N / public-N map back
+                self.by_ip[ip] = label
+            return self.by_ip[ip]
+
+    def ip(self, alias):
+        with self.lock:
+            return self.by_alias.get(str(alias).strip().lower())
+
+
+def _addr(m, aliases):
+    tok = m.group(0)
+    core = tok.split('%', 1)[0]  # an IPv6 zone (%en0) goes too
+    tail = ''
+    while core and core[-1] in '.:':
+        core, tail = core[:-1], core[-1] + tail
+    try:
+        ip = ipaddress.ip_address(core)
+    except ValueError:
+        host, sep, port = core.rpartition(':')  # ip:port
+        try:
+            if not sep or not port.isdigit():
+                return tok
+            ip, tail = ipaddress.ip_address(host), ':' + port + tail
+            if ip.version != 4:
+                return tok
+        except ValueError:
+            return tok
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return aliases.alias(ip) + tail
+
+
+def scrub_text(text, aliases):
+    """MACs, IPs and seconds out of one string (see the comment above)."""
+    text = _MAC.sub('[mac]', text)
+    text = _ADDR.sub(lambda m: _addr(m, aliases), text)
+    return _SECONDS.sub(r'\1', text)
+
+
+def _scrub(value, aliases):
+    if isinstance(value, str):
+        return scrub_text(value, aliases)
+    if isinstance(value, dict):
+        return {k: _scrub(v, aliases) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_scrub(v, aliases) for v in value]
+    return value
+
+
+def _url_without_secrets(url):
+    try:
+        u = urllib.parse.urlsplit(str(url))
+        host = u.hostname or ''
+        if u.port:
+            host += f':{u.port}'
+        return urllib.parse.urlunsplit((u.scheme, host, u.path, '', ''))
+    except ValueError:
+        return None
+
+
+def _cap_clients(group):
+    names = group.get('clients') or []
+    if len(names) > MIN_CLIENTS:
+        group = dict(group, clients=names[:MIN_CLIENTS], clients_total=len(names))
+    return group
+
+
+def _shape(name, r):
+    """Per-tool trimming before the generic scrub. r is a fresh copy, safe to change."""
+    if name == 'recent_queries':
+        groups = r.get('domains') or []
+        if len(groups) > MIN_GROUPS:
+            r['domains'] = groups[:MIN_GROUPS]
+            r['groups_returned'] = MIN_GROUPS
+            r['note'] = ((r.get('note') or '') + f' Showing the {MIN_GROUPS} most recent of '
+                         f'{r.get("groups_total", len(groups))} domain/status groups; filter by '
+                         'device or domain to see others.').strip()
+        r['domains'] = [_cap_clients(g) for g in r.get('domains') or []]
+    elif name == 'why_blocked':
+        for e in r.get('allow_or_deny_entries_matching') or []:
+            e.pop('comment', None)
+        for e in r.get('blocklist_entries_matching') or []:
+            e.pop('adlist_comment', None)
+            if e.get('adlist'):
+                e['adlist'] = _url_without_secrets(e['adlist'])
+        rows = r.pop('queries_last_24h_newest_first', None) or []
+        r['queries_last_24h'] = [_cap_clients(g) for g in group_queries(rows)]
+        r['queries_last_24h_rows'] = len(rows)
+    elif name == 'list_devices':
+        devs = r.get('devices') or []
+        r['devices'] = [{'names': d.get('names'), 'addresses': d.get('ips'),
+                         'vendor': d.get('vendor'), 'last_query': d.get('last_query'),
+                         'queries': d.get('queries')} for d in devs[:MIN_DEVICES]]
+        if len(devs) > MIN_DEVICES:
+            r['devices_total'] = len(devs)
+    elif name == 'list_allowlist':
+        entries = r.get('allowlist') or []
+        r['allowlist'] = [{k: v for k, v in e.items() if k != 'comment'} for e in entries[:MIN_ALLOW]]
+        if len(entries) > MIN_ALLOW:
+            r['allowlist_total'] = len(entries)
+    return r
+
+
+def minimize(name, result, aliases, detail=None):
+    """What the model provider gets from read tool NAME: RESULT unchanged with detail 'full',
+    else trimmed by _shape and scrubbed (aliases, no MACs, no seconds)."""
+    if (detail or PROVIDER_DETAIL) == 'full':
+        return result
+    if isinstance(result, dict):
+        result = _shape(name, json.loads(json.dumps(result, default=str)))
+    return _scrub(result, aliases)
+
+
+def unalias_args(args, aliases):
+    """A device the model names by alias (recent_queries client='device-3') gets its address
+    back, so Pi-hole can filter on it. Only the client argument takes a device."""
+    if not isinstance(args, dict) or not isinstance(args.get('client'), str):
+        return args
+    ip = aliases.ip(args['client'])
+    return dict(args, client=ip) if ip else args
