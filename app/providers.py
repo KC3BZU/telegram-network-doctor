@@ -210,7 +210,9 @@ class AnthropicProvider:
         for it in getattr(resp.usage, 'iterations', None) or []:
             if getattr(it, 'type', None) in ('message', 'fallback_message'):
                 attempts.append(self.usage(it, getattr(it, 'model', None) or served))
-        if not attempts:
+        if attempts:
+            attempts[-1].searches = usage.searches   # searches are reported for the served attempt
+        else:
             attempts = [usage]
         finish = _STOP.get(resp.stop_reason, 'end')
         if finish == 'tool_calls' and not calls:

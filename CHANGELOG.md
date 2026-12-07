@@ -14,6 +14,14 @@ and Docker Hub.
 - Model calls now go through a small provider layer (`app/providers.py`) with Anthropic as the
   only and default backend. Settings, caching, effort and server-side fallback are unchanged;
   this prepares for OpenAI-compatible endpoints and Ollama (#12).
+- Spend is metered per billed attempt at the rate of the model that ran it. Before, every request
+  was priced at `MODEL`'s rate, so a request that server-side fallback handed to another model
+  was priced wrongly and its declined attempt wasn't counted. Prices now cover every current
+  Claude model, with per-model cache-read rates (#14).
+- New `MODEL_PRICES` setting for models outside the built-in table. A `MODEL` with no price
+  stops startup with a message, since the budget couldn't be enforced (#14).
+- `usage.jsonl` records the provider, the model that ran and, after a fallback, the model that
+  was requested; `/usage` splits the day by model when more than one ran (#14).
 - Tool arguments that aren't a JSON object are refused before any tool runs, and error replies
   say "model API" rather than "Claude API".
 

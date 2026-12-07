@@ -318,6 +318,7 @@ mounted at `/run/secrets/<name in lower case>`.
 | `EFFORT` | `medium` | `low`, `medium` or `high`. |
 | `FALLBACKS` | `default` | Server-side model fallback when the model is overloaded. Empty = off. |
 | `DAILY_BUDGET_USD` | `1.00` | Estimated daily spend cap, checked before every model request. |
+| `MODEL_PRICES` | | Prices for models not in the built-in table, e.g. `my-model=1.25/10` (USD per million input/output tokens; optional third and fourth values for cache reads and writes). Comma-separated. A configured `MODEL` with no price stops startup. |
 | `MAX_TOOL_ROUNDS` | `12` | Tool rounds per question before it must answer. |
 | `MAX_CONCURRENT_TURNS` | `4` | Questions answered at once; more wait up to 10 s, then get "busy". |
 | `IDLE_RESET_MINUTES` | `30` | A chat forgets the conversation after this long. |
@@ -341,7 +342,12 @@ downgraded to `http://`. Point `PIHOLE_URL` at the final address, with the right
 port (e.g. `https://192.168.1.5` if Pi-hole redirects HTTP to HTTPS): a redirect shows up as
 an error naming both addresses.
 
-Spend figures are estimates from token counts; the Anthropic Console has the real bill.
+Spend figures are estimates from token counts, priced per model from a built-in table of
+Anthropic rates (`app/pricing.py`) or `MODEL_PRICES`. When server-side fallback hands a
+question to another model, `/data/usage.jsonl` gets a line per attempt, each charged at the
+rate of the model that ran it, and `/usage` splits the day by model. A fallback model with no
+known price is charged at the highest known rate and logged. The Anthropic Console has the
+real bill.
 
 ## Privacy
 
