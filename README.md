@@ -330,6 +330,7 @@ mounted at `/run/secrets/<name in lower case>`.
 | `HEALTH_ALERT_MINUTES` | `60` | How long unhealthy before the one message. |
 | `HEALTH_ALERT_USERS` | all allowed users | Telegram IDs that get health messages. |
 | `DATA_DIR` | `/data` | |
+| `PROVIDER_DETAIL` | `minimal` | What tool results the model gets: `minimal` replaces addresses with aliases and drops comments, `full` sends them unchanged (see [Privacy](#privacy)). |
 | `LOG_LEVEL` | `INFO` | `DEBUG` adds message content to the log (see [Privacy](#privacy)). |
 | `TZ` | `Etc/UTC` | |
 
@@ -344,11 +345,47 @@ Spend figures are estimates from token counts; the Anthropic Console has the rea
 
 ## Privacy
 
-To diagnose, the bot sends the question, domain names, device names and IP addresses from
-Pi-hole's query log, and your network notes to the Anthropic API. Anthropic doesn't train on
-API data by default. Telegram sees the chat. Apart from the public resolver and website
-checks below, nothing else leaves your network, and the container opens no ports (it long-polls
-Telegram).
+To diagnose, the bot sends the question, your network notes, and the results of the checks it
+runs to the Anthropic API. Anthropic doesn't train on API data by default. Telegram sees the
+chat. Apart from the public resolver and website checks below, nothing else leaves your
+network, and the container opens no ports (it long-polls Telegram).
+
+`PROVIDER_DETAIL` decides how much of each check result the model gets. All of it passes
+through one function, `minimize()` in `app/tools.py`.
+
+`full` sends every result as the tool returns it: client IP addresses, exact times to the
+second, comments on Pi-hole allow, deny and blocklist entries, blocklist URLs as configured,
+and why_blocked's last 15 queries row by row.
+
+`minimal` (the default) keeps what a diagnosis needs: the domain names, device names (from
+Pi-hole or reverse DNS, so "my phone" still works), block status, CNAMEs, counts, rcodes and
+resolver answers. In every result, everywhere:
+
+- IP addresses (IPv4 and IPv6, also inside text such as DNS answers and error messages) become
+  aliases that stay the same for the chat: `device-N` for a LAN or other non-public address,
+  `public-N` for an internet address. The model can pass `device-N` back as `recent_queries`'
+  `client`, and the bot puts the address back before asking Pi-hole. The resolvers you set
+  (`PIHOLE_URL`'s host, `PIHOLE_DNS`, `LAN_DNS`, `PUBLIC_DNS`) are named by role: `pihole`
+  (or `pihole-dns` when DNS goes to another address), `lan-dns`, `public-dns`. The only
+  addresses kept are `0.0.0.0`, `::`, `127.0.0.1` and `::1`: they are Pi-hole's block answers
+  and identify nothing.
+- MAC addresses become `[mac]`, and times lose their seconds (`2026-12-06 14:03`).
+
+And per tool:
+
+| Tool | `minimal` sends |
+|---|---|
+| `recent_queries` | Per domain and status: count, last seen, CNAME, and up to 5 device names or aliases (`clients_total` when there are more). At most 40 groups, the newest; `groups_total` and `matching_rows` still count everything. Scan coverage and notes as in `full`. |
+| `why_blocked` | Matching allow and deny entries (list, entry, enabled) without their comments; matching blocklists (entry, enabled, URL without query string or user info) without their comments; the last 24 hours' queries grouped like `recent_queries` instead of 15 raw rows (no client IP, reply type or seconds). |
+| `list_devices` | Up to 30 devices, most recently active first: names, address aliases, vendor, last query time, query count; `devices_total` when there are more. |
+| `list_allowlist` | Up to 100 entries: kind, entry, enabled, date added, without comments; `allowlist_total` when there are more. |
+| `dns_lookup` | Each resolver by role, rcode, time, answers with addresses as aliases (the same address gets the same alias across resolvers, so they can be compared), EDE codes, `looks_blocked`. |
+| `website_check` | As in `full` (status, redirect scheme and host, TLS, timings), with the public address as an alias. |
+| `pihole_status` | As in `full` (counts only), times to the minute. |
+| `service_status`, `container_status` | As in `full`, with addresses in your service URLs and errors as aliases and times to the minute. |
+
+Your network notes (`NETWORK_NOTES`, `NETWORK_NOTES_FILE`) are sent as you wrote them in both
+modes: write there only what you want the model to know. The question itself is sent as typed.
 
 The public resolver (`PUBLIC_DNS`, Cloudflare's 1.1.1.1 by default) receives the names that
 `dns_lookup` compares and that `website_check` resolves. It never receives local or private

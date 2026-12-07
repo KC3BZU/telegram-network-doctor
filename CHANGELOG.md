@@ -6,6 +6,11 @@ and Docker Hub.
 
 ## Unreleased
 
+- New `PROVIDER_DETAIL` setting, default `minimal`: tool results sent to the model replace IP
+  addresses with stable per-chat aliases (`device-3`, `public-1`, `pihole`), drop MAC addresses,
+  seconds and Pi-hole entry comments, group `why_blocked`'s query rows, and cap long lists.
+  Domain and device names stay. This changes what existing installs send; set
+  `PROVIDER_DETAIL=full` for the previous behaviour. See the README's Privacy section. (#6)
 - Local and private names (single-label, `.local`, `.lan`, `.home.arpa`, `.internal`,
   `.localhost`, new `LOCAL_DOMAINS` suffixes, reverse names of private addresses) are no longer
   sent to the public resolver: `dns_lookup` says it skipped it and `website_check` refuses.

@@ -96,14 +96,15 @@ def network_notes():
     return text
 
 
-def build_system_prompt(users, notes, lan_dns, services_on, containers_on, allow_changes):
+def build_system_prompt(users, notes, lan_dns, services_on, containers_on, allow_changes,
+                        detail='minimal'):
     with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'system_prompt.md')) as f:
         s = f.read()
     names = ', '.join(sorted(set(users.values()))) or 'the people the owner allowed'
     reads = ['dns_lookup (Pi-hole vs ' + ('the LAN resolver vs ' if lan_dns else '') + 'a public resolver)',
              'why_blocked (which list entry blocks a domain, plus its recent queries)',
              'recent_queries (what was blocked lately, optionally for one device)',
-             'list_devices (map "my phone" to an IP/name)', 'pihole_status', 'list_allowlist',
+             'list_devices (map "my phone" to a device)', 'pihole_status', 'list_allowlist',
              'website_check (does the site answer from here, bypassing Pi-hole)']
     if services_on:
         reads.insert(0, 'service_status (are the self-hosted services up)')
@@ -133,7 +134,14 @@ def build_system_prompt(users, notes, lan_dns, services_on, containers_on, allow
         write = ('You cannot change Pi-hole. When an allowlist entry would fix something, name the exact '
                  'entry (and whether it should be exact or a wildcard) so whoever runs Pi-hole can add it.')
     notes = f'\n## What the owner says about this network\n\n{notes}\n' if notes else ''
-    for k, v in {'USERS': names, 'FIX': fix, 'LAN_DNS': lan, 'SERVICES': svc, 'NOTES': notes,
+    aliases = ('- For privacy, tool results replace IP addresses with names that stay the same for '
+               'this conversation: device-N is a device or other address in the house, public-N an '
+               'internet address, and names like pihole or public-dns are the configured resolvers. Pass '
+               'device-N as recent_queries\' client to filter on that device. Times are to the minute. '
+               'Talk about devices by name where there is one, and never guess an address.'
+               ) if detail != 'full' else ''
+    for k, v in {'USERS': names, 'FIX': fix, 'LAN_DNS': lan, 'DETAIL': aliases, 'SERVICES': svc,
+                 'NOTES': notes,
                  'READ_TOOLS': ', '.join(reads), 'WRITE_TOOLS': write}.items():
         s = s.replace('{{' + k + '}}', v)
     return re.sub(r'\n{3,}', '\n\n', s)
@@ -397,16 +405,16 @@ TOOL_DEFS = [
      'input_schema': schema({'domain': {'type': 'string'}}, ['domain'])},
     {'name': 'recent_queries',
      'description': 'Recent Pi-hole queries grouped by domain and status, newest first. By '
-                    'default only blocked ones. Filter by device (IP or Pi-hole client name) '
+                    'default only blocked ones. Filter by device (name, alias or address) '
                     'and/or a substring of the domain.',
      'input_schema': schema({
          'minutes': {'type': 'integer', 'description': 'Look-back window, 1 to 1440. Default 15.'},
-         'client': {'type': 'string', 'description': 'Device IP or name from list_devices'},
+         'client': {'type': 'string', 'description': 'Device name, alias (device-3) or IP from list_devices'},
          'domain_contains': {'type': 'string', 'description': 'e.g. "target" or "target.com"'},
          'only_blocked': {'type': 'boolean', 'description': 'Default true'},
          'limit': {'type': 'integer', 'description': 'Max domains returned, default 60'}})},
     {'name': 'list_devices',
-     'description': 'Devices Pi-hole has seen: names, IPs, vendor, last query time. Use it to '
+     'description': 'Devices Pi-hole has seen: names, addresses, vendor, last query time. Use it to '
                     'work out which device is "my phone" or "the TV".',
      'input_schema': schema({})},
     {'name': 'pihole_status',
@@ -414,7 +422,7 @@ TOOL_DEFS = [
                     'blocklists were last updated.',
      'input_schema': schema({})},
     {'name': 'list_allowlist',
-     'description': 'Every Pi-hole allowlist entry (exact and wildcard/regex) with its comment.',
+     'description': 'Every Pi-hole allowlist entry (exact and wildcard/regex) and when it was added.',
      'input_schema': schema({})},
     {'name': 'website_check',
      'description': 'Connect to a public website from this server and read its first HTTP '
@@ -482,6 +490,7 @@ def active_tools(lan_dns, services_on, containers_on, allow_changes):
 class Conversation:
     def __init__(self):
         self.messages, self.notes = [], []
+        self.aliases = tools.Aliases()  # stable device-N / public-N names for this chat
         self.chat_id = self.uid = None
         self.last, self.context_tokens = 0.0, 0
         self.lock = threading.Lock()
@@ -501,7 +510,11 @@ class Bot:
         except OSError as e:
             sys.exit(f'network-doctor: LAN_DNS could not be resolved: {e}')
         svc_on, ctr_on = services.services_enabled(), services.containers_enabled()
-        self.system = build_system_prompt(USERS, network_notes(), lan, svc_on, ctr_on, ALLOW_CHANGES)
+        if tools.PROVIDER_DETAIL not in tools.PROVIDER_DETAILS:
+            sys.exit(f'network-doctor: PROVIDER_DETAIL must be minimal or full, not {tools.PROVIDER_DETAIL!r}')
+        log.info('provider detail: %s', tools.PROVIDER_DETAIL)
+        self.system = build_system_prompt(USERS, network_notes(), lan, svc_on, ctr_on, ALLOW_CHANGES,
+                                          tools.PROVIDER_DETAIL)
         self.tools = active_tools(lan, svc_on, ctr_on, ALLOW_CHANGES)
         log.info('tools: %s', ', '.join(t['name'] for t in self.tools))
         self.ledger = Ledger()
@@ -604,7 +617,8 @@ class Bot:
             fn = READ_TOOLS.get(name)
             if not fn:
                 return f'unknown tool {name}', True
-            res = fn(args)
+            # The one place tool output is cut down for the model provider (PROVIDER_DETAIL).
+            res = tools.minimize(name, fn(tools.unalias_args(args, conv.aliases)), conv.aliases)
             out = json.dumps(res, default=str)
             items = f', {len(res)} items' if isinstance(res, list) else ''
             log.info('tool %s ok in %.1fs: %d chars%s', name, time.monotonic() - t0, len(out), items)
@@ -613,14 +627,19 @@ class Bot:
         except tools.ToolError as e:
             log.info('tool %s error in %.1fs', name, time.monotonic() - t0)
             log.debug('tool %s error: %s', name, e)
-            return str(e), True
+            return self.hide(conv, str(e)), True
         except (KeyError, TypeError, ValueError) as e:
             log.info('tool %s bad arguments (%s)', name, type(e).__name__)
-            return f'bad arguments: {e}', True
+            return self.hide(conv, f'bad arguments: {e}'), True
         except Exception as e:  # keep the conversation alive
             # The message can carry a domain or URL: the traceback only at DEBUG.
             log.error('tool %s failed: %s', name, type(e).__name__, exc_info=log.isEnabledFor(logging.DEBUG))
-            return f'tool failed: {type(e).__name__}: {e}', True
+            return self.hide(conv, f'tool failed: {type(e).__name__}: {e}'), True
+
+    @staticmethod
+    def hide(conv, text):
+        """An error message as the model gets it: addresses aliased, like tool results."""
+        return text if tools.PROVIDER_DETAIL == 'full' else tools.scrub_text(text, conv.aliases)
 
     # ---- proposals
     # A proposal is bound to the person it was made for: their user id, their private chat and the
