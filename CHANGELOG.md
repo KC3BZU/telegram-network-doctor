@@ -4,6 +4,13 @@ All notable changes to Network Doctor (telegram-network-doctor). Versions follow
 [semantic versioning](https://semver.org); each release is a `vX.Y.Z` tag with images on GHCR
 and Docker Hub.
 
+## Unreleased
+
+- Health watch: delivery of the alert and the recovery message is tracked per recipient. A
+  recipient Telegram didn't accept is retried with backoff (1 to 30 min, up to 6 hours, across
+  restarts) without repeating it to the others; the recovery message goes only to people who got
+  the alert. Existing `health_watch.json` files are read as before. (#10)
+
 ## 0.2.0 (2026-12-06)
 
 Security and correctness fixes from a review of 0.1. Existing installs: read the changes below
