@@ -343,11 +343,23 @@ def _q(x):
             'cname': x.get('cname'), 'reply': (x.get('reply') or {}).get('type')}
 
 
+# Recent-query scans page through Pi-hole's log (newest first) in PAGE-row pages, at most
+# MAX_PAGES requests per call. Filters Pi-hole supports are applied there, so a page holds only
+# candidate rows; a scan that stops at the cap says how much of the window it covered.
+QUERY_PAGE_ROWS = 1000
+QUERY_MAX_PAGES = 10
+
+
 def recent_queries(minutes=15, client=None, domain_contains=None, only_blocked=True, limit=60):
     minutes = max(1, min(int(minutes or 15), 24 * 60))
     limit = max(1, min(int(limit or 60), 150))
-    params = {'from': int(time.time()) - minutes * 60, 'length': 1000}
-    by_name = None
+    until = int(time.time()) + 1
+    since = until - 1 - minutes * 60
+    # Pi-hole v6 /api/queries: from (inclusive) and until (exclusive) timestamps, domain and
+    # client_ip (exact or * wildcards), upstream=blocklist (every blocked status), and
+    # cursor + start + length for paging a fixed snapshot of the log.
+    params = {'from': since, 'until': until}
+    by_name = needle = None
     if client:
         client = str(client).strip()
         try:
@@ -355,16 +367,61 @@ def recent_queries(minutes=15, client=None, domain_contains=None, only_blocked=T
             params['client_ip'] = client
         except ValueError:
             by_name = client.lower()  # names may come from reverse DNS, so filter here
-            params['length'] = 5000
     if domain_contains:
-        params['domain'] = '*' + clean_domain(domain_contains) + '*'
-    rows = [_q(x) for x in pihole('GET', '/queries', params=params).get('queries', [])]
+        needle = clean_domain(domain_contains)
+        params['domain'] = '*' + needle + '*'
+    if only_blocked:
+        params['upstream'] = 'blocklist'
+
+    rows, examined, pages, cursor, oldest, complete = [], 0, 0, None, None, False
+    while pages < QUERY_MAX_PAGES:
+        page = dict(params, length=QUERY_PAGE_ROWS, start=pages * QUERY_PAGE_ROWS)
+        if cursor is not None:
+            page['cursor'] = cursor  # newer queries arriving mid-scan don't shift the pages
+        r = pihole('GET', '/queries', params=page)
+        pages += 1
+        batch = r.get('queries') or []
+        if cursor is None:
+            cursor = r.get('cursor')
+        examined += len(batch)
+        for x in batch:
+            t = x.get('time')
+            if t is not None and (oldest is None or t < oldest):
+                oldest = t
+            rows.append(_q(x))
+        if len(batch) < QUERY_PAGE_ROWS or cursor is None:
+            complete = len(batch) < QUERY_PAGE_ROWS
+            break
+
+    # Pi-hole already filtered these; checking again costs nothing and keeps LIKE's _ honest
+    if needle:
+        rows = [r for r in rows if needle in (r['domain'] or '')]
     if by_name:
         rows = [r for r in rows if by_name in (r['client'] or '').lower()]
     if only_blocked:
         rows = [r for r in rows if r['blocked']]
-    return {'window_minutes': minutes, 'filter_client': client, 'only_blocked': bool(only_blocked),
-            'matching_queries': len(rows), 'domains': group_queries(rows, limit)}
+
+    covered_from = since if complete else (oldest if oldest is not None else until)
+    out = {'window_minutes': minutes, 'window_from': stamp(since), 'window_until': stamp(until),
+           'filter_client': client, 'filter_domain_contains': needle,
+           'only_blocked': bool(only_blocked),
+           'scan': {'pages': pages, 'rows_examined': examined,
+                    'covered_from': stamp(covered_from), 'covered_until': stamp(until),
+                    'covered_minutes': round((until - covered_from) / 60, 1)},
+           'partial': not complete,
+           'matching_rows': len(rows),
+           'groups_total': len({(r['domain'], r['status']) for r in rows})}
+    out['domains'] = group_queries(rows, limit)
+    out['groups_returned'] = len(out['domains'])
+    if not complete:
+        out['note'] = (f'Partial: stopped after {pages} pages ({examined} rows), so only the '
+                       f'newest {out["scan"]["covered_minutes"]} of {minutes} minutes were '
+                       'examined. matching_rows counts only that span. Narrow the window or '
+                       'filter by device or domain to see all of it.')
+    elif out['groups_total'] > out['groups_returned']:
+        out['note'] = (f'Showing the {out["groups_returned"]} most recent of '
+                       f'{out["groups_total"]} domain/status groups.')
+    return out
 
 
 def group_queries(rows, limit=60):

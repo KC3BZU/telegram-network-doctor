@@ -4,6 +4,15 @@ All notable changes to Network Doctor (telegram-network-doctor). Versions follow
 [semantic versioning](https://semver.org); each release is a `vX.Y.Z` tag with images on GHCR
 and Docker Hub.
 
+## Unreleased
+
+- `recent_queries` asks Pi-hole to filter by time window, domain, client IP and blocked status,
+  and pages through the query log (at most 10 pages of 1000 rows) instead of filtering one
+  fixed batch locally. Results report the span actually examined, rows and pages read, and
+  `partial: true` with a note when the cap was hit before the window was covered.
+  `matching_rows` (rows that matched) is now separate from `groups_returned` (domain groups
+  shown); `matching_queries` is gone. (#9)
+
 ## 0.2.0 (2026-12-06)
 
 Security and correctness fixes from a review of 0.1. Existing installs: read the changes below

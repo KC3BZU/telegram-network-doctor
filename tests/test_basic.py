@@ -71,6 +71,7 @@ class FakePiHole(BaseHTTPRequestHandler):
     writes = 0
     groups = [{'id': 0, 'name': 'Default'}, {'id': 2, 'name': 'Kids'}]
     seen = []                              # (method, path, headers) of every request
+    queries = []                           # query log rows, as /api/queries returns them, plus 'id'
 
     def log_message(self, *a):
         pass
@@ -132,13 +133,37 @@ class FakePiHole(BaseHTTPRequestHandler):
             return self._send(200, {'domains': [e for e in self.allow if e['kind'] == kind]})
         if self.path.startswith('/api/groups'):
             return self._send(200, {'groups': self.groups})
+        if self.path.startswith('/api/queries'):
+            return self._send(200, self._queries())
         self._send(404, {})
+
+    def _queries(self):
+        """The parts of Pi-hole v6 /api/queries that tools.recent_queries uses."""
+        import fnmatch
+        q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(self.path).query))
+        top = max((x['id'] for x in self.queries), default=0)
+        cursor = int(q['cursor']) if 'cursor' in q else top
+        rows = [x for x in self.queries if x['id'] <= cursor]
+        if 'from' in q:
+            rows = [x for x in rows if x['time'] >= float(q['from'])]
+        if 'until' in q:
+            rows = [x for x in rows if x['time'] < float(q['until'])]
+        if 'domain' in q:
+            rows = [x for x in rows if fnmatch.fnmatch(x['domain'], q['domain'])]
+        if 'client_ip' in q:
+            rows = [x for x in rows if x['client']['ip'] == q['client_ip']]
+        if q.get('upstream') == 'blocklist':
+            rows = [x for x in rows if x['status'] in tools.BLOCKED_STATUSES]
+        rows.sort(key=lambda x: x['id'], reverse=True)
+        start, length = int(q.get('start', 0)), int(q.get('length', 100))
+        return {'queries': rows[start:start + length], 'cursor': cursor,
+                'recordsTotal': len(self.queries), 'recordsFiltered': len(rows)}
 
 
 @pytest.fixture
 def fake_pihole():
     FakePiHole.sessions, FakePiHole.logins, FakePiHole.allow, FakePiHole.writes = set(), 0, [], 0
-    FakePiHole.seen = []
+    FakePiHole.seen, FakePiHole.queries = [], []
     srv = HTTPServer(('127.0.0.1', 0), FakePiHole)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     yield f'http://127.0.0.1:{srv.server_port}/api'
@@ -210,6 +235,82 @@ def test_pihole_session_refuses_redirect(redirector, code):
 
 
 # ---------------------------------------------------------------- services file
+
+def query_log(now, n, **row):
+    """n rows, newest first, one second apart, ending at now; ids continue the fake log."""
+    base = max((x['id'] for x in FakePiHole.queries), default=0)
+    out = []
+    for i in range(n):
+        x = {'id': base + n - i, 'time': now - i, 'type': 'A', 'domain': 'busy.example.com',
+             'status': 'FORWARDED', 'cname': None, 'reply': {'type': 'IP'},
+             'client': {'ip': '192.0.2.10', 'name': 'laptop'}}
+        x.update(row)
+        out.append(x)
+    FakePiHole.queries += out
+    return out
+
+
+@pytest.fixture
+def query_pihole(fake_pihole, monkeypatch):
+    monkeypatch.setattr(tools, '_client', tools.PiHole(fake_pihole, 'app-pass'))
+    monkeypatch.setattr(tools, 'QUERY_PAGE_ROWS', 50)
+    monkeypatch.setattr(tools, 'QUERY_MAX_PAGES', 10)
+    monkeypatch.setattr(tools, 'device_name', lambda ip: None)
+    return FakePiHole
+
+
+def query_requests():
+    return [dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(p).query))
+            for m, p, _ in FakePiHole.seen if p.startswith('/api/queries')]
+
+
+def test_recent_queries_pages_past_a_busy_first_page(query_pihole):
+    now = time.time()
+    # the tablet's lookups are older than 120 rows of chatter from the laptop
+    query_log(now - 300, 20, domain='games.example.net', client={'ip': '192.0.2.20', 'name': 'kids-tablet'})
+    query_log(now - 1, 120)
+    r = tools.recent_queries(minutes=15, client='kids-tablet', only_blocked=False)
+    assert r['partial'] is False and 'note' not in r
+    assert r['matching_rows'] == 20 and r['groups_total'] == r['groups_returned'] == 1
+    assert r['domains'][0]['domain'] == 'games.example.net' and r['domains'][0]['count'] == 20
+    assert r['scan']['pages'] == 3 and r['scan']['rows_examined'] == 140
+    assert r['scan']['covered_minutes'] == 15
+    reqs = query_requests()
+    assert [q['start'] for q in reqs] == ['0', '50', '100']
+    assert 'cursor' not in reqs[0] and reqs[1]['cursor'] == reqs[2]['cursor'] == str(max(
+        x['id'] for x in FakePiHole.queries))
+
+
+def test_recent_queries_pushes_filters_to_pihole(query_pihole):
+    now = time.time()
+    query_log(now - 100, 5, domain='ads.tracker.example', status='GRAVITY')
+    query_log(now - 1, 200)                               # allowed chatter, filtered by Pi-hole
+    query_log(now - 1, 3, domain='ads.tracker.example', status='GRAVITY', client={'ip': '192.0.2.99'})
+    r = tools.recent_queries(minutes=10, client='192.0.2.10', domain_contains='tracker')
+    assert r['matching_rows'] == 5 and r['partial'] is False and r['scan']['pages'] == 1
+    q = query_requests()[0]
+    assert q['upstream'] == 'blocklist' and q['client_ip'] == '192.0.2.10'
+    assert q['domain'] == '*tracker*' and float(q['until']) - float(q['from']) == 601  # until is exclusive
+
+
+def test_recent_queries_capped_scan_reports_partial(query_pihole, monkeypatch):
+    monkeypatch.setattr(tools, 'QUERY_MAX_PAGES', 2)
+    now = time.time()
+    query_log(now - 1, 300)                               # 300 s of traffic, 100 fit in the budget
+    r = tools.recent_queries(minutes=15, only_blocked=False)
+    assert r['partial'] is True and r['scan']['pages'] == 2 and r['scan']['rows_examined'] == 100
+    assert r['matching_rows'] == 100 and r['groups_total'] == 1
+    assert r['scan']['covered_minutes'] < 3 and 'Partial' in r['note']
+
+
+def test_recent_queries_groups_returned_vs_matching(query_pihole):
+    now = time.time()
+    for i in range(5):
+        query_log(now - 10 - i, 2, domain=f'd{i}.example.com')
+    r = tools.recent_queries(minutes=5, only_blocked=False, limit=3)
+    assert r['matching_rows'] == 10 and r['groups_total'] == 5 and r['groups_returned'] == 3
+    assert r['partial'] is False and '3 most recent of 5' in r['note']
+
 
 def test_load_services(tmp_path):
     assert services.load_services(str(tmp_path / 'missing.yaml')) is None
