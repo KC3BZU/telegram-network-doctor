@@ -4,7 +4,7 @@ All notable changes to Network Doctor (telegram-network-doctor). Versions follow
 [semantic versioning](https://semver.org); each release is a `vX.Y.Z` tag with images on GHCR
 and Docker Hub.
 
-## Unreleased
+## 0.3.0 (2026-12-06)
 
 - New `PROVIDER_DETAIL` setting, default `minimal`: tool results sent to the model replace IP
   addresses with stable per-chat aliases (`device-3`, `public-1`, `pihole`), drop MAC addresses,
