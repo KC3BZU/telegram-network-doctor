@@ -6,6 +6,19 @@ and Docker Hub.
 
 ## Unreleased
 
+- Local and private names (single-label, `.local`, `.lan`, `.home.arpa`, `.internal`,
+  `.localhost`, new `LOCAL_DOMAINS` suffixes, reverse names of private addresses) are no longer
+  sent to the public resolver: `dns_lookup` says it skipped it and `website_check` refuses.
+  `website_check` drops the URL's query string and fragment and returns diagnostic fields
+  (status, redirect scheme and host, TLS issuer and expiry, timings) instead of raw header
+  text; `status_line`, `location`, `server`, `cf-ray` and `content-type` are replaced by
+  `status`, `redirect`, `behind_cloudflare` and `content_type`. (part of #6)
+- `recent_queries` asks Pi-hole to filter by time window, domain, client IP and blocked status,
+  and pages through the query log (at most 10 pages of 1000 rows) instead of filtering one
+  fixed batch locally. Results report the span actually examined, rows and pages read, and
+  `partial: true` with a note when the cap was hit before the window was covered.
+  `matching_rows` (rows that matched) is now separate from `groups_returned` (domain groups
+  shown); `matching_queries` is gone. (#9)
 - Health watch: delivery of the alert and the recovery message is tracked per recipient. A
   recipient Telegram didn't accept is retried with backoff (1 to 30 min, up to 6 hours, across
   restarts) without repeating it to the others; the recovery message goes only to people who got
