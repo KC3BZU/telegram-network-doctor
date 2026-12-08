@@ -109,6 +109,25 @@ def test_unpriced_model_refuses_to_start(bot, monkeypatch):
         bot.Bot()
 
 
+def test_model_marked_ceiling_or_free(bot, monkeypatch):
+    """MODEL_PRICES model=ceiling starts, reserving at the highest known rate; model=free
+    reserves nothing. (pricing.py is shared with plex-ratingguard, which tests it fully.)"""
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'sk-ant-test')
+    monkeypatch.setattr(bot, 'MODEL', 'some-new-model')
+    monkeypatch.setenv('MODEL_PRICES', 'some-new-model=ceiling')
+    _, prices = bot.start_provider()
+    assert bot.Ledger(prices=prices).reserve(1000) > 0
+    monkeypatch.setenv('MODEL_PRICES', 'some-new-model=free')
+    _, prices = bot.start_provider()
+    assert bot.Ledger(prices=prices).reserve(1000) == 0.0
+
+
+def test_openai_searches_are_priced(bot):
+    p = bot.pricing.Prices(spec='gpt-x=1/8')
+    assert p.cost(providers.Usage('openai', 'gpt-x', searches=2))[0] == pytest.approx(0.02)
+    assert p.cost(providers.Usage('openai', 'odd', input_tokens=1))[1] == 'ceiling'
+
+
 def test_provider_error_after_a_proposal_does_not_repeat_it(bot, monkeypatch):
     tools = bot.tools
     monkeypatch.setattr(tools, 'find_allow_entry', lambda d, w: None)

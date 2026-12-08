@@ -6,11 +6,15 @@ otherwise. These are estimates for the caps; the provider's console has the real
 Built-in rates cover current Anthropic models, also as Amazon Bedrock names them
 (anthropic.claude-...; Bedrock's global endpoint bills the same rates; regional endpoints add
 10 percent, so price those with MODEL_PRICES). Any other model is priced with MODEL_PRICES:
-  MODEL_PRICES="some-model=1.25/10,other=0.5/2/0.05"
+  MODEL_PRICES="some-model=1.25/10,other=0.5/2/0.05,odd-model=ceiling,lan-model=free"
   (input/output[/cache read[/cache write]], USD per million tokens)
+  ceiling: knowingly unpriced; counted at the highest known rate, without a warning
+  free: costs nothing per token (a server you run yourself that the bot can't tell is local)
 A model with no rate is "unpriced". Callers decide what that means: the bots refuse to start
 with an unpriced configured model, and price an unexpected one (say, a fallback target added
 after this table was written) at the highest known rate, so a budget is never under-counted.
+Models of a free provider (a local server) cost nothing and never use up a budget.
+Provider-hosted web search is charged per search on top of tokens (SEARCH_USD).
 
 This module is kept the same in plex-ratingguard and telegram-network-doctor.
 """
@@ -60,25 +64,33 @@ ANTHROPIC = {
     'claude-haiku-5-5': Rate(0.10, 0.50, long_from=100_000, long_input=0.50, long_output=2.50),
     'claude-haiku-4-5': Rate(1.0, 5.0),
 }
-# Provider-hosted web search, USD per search.
-SEARCH_USD = {'anthropic': 0.01}
+# Provider-hosted web search, USD per search (checked 2026-12-08): Anthropic $10 per 1,000;
+# OpenAI's web_search tool $10 per 1,000, its search content tokens billed as input tokens.
+SEARCH_USD = {'anthropic': 0.01, 'openai': 0.01}
+# MODEL_PRICES keywords instead of a rate.
+CEILING, FREE = 'ceiling', 'free'
 
 
 def parse(spec):
-    """MODEL_PRICES text -> {model: Rate}. Raises ValueError naming the bad entry."""
+    """MODEL_PRICES text -> {model: Rate, CEILING or FREE}. Raises ValueError naming the bad
+    entry."""
     out = {}
     for part in (spec or '').split(','):
         part = part.strip()
         if not part:
             continue
         model, _, nums = part.partition('=')
+        if model.strip() and nums.strip().lower() in (CEILING, FREE):
+            out[model.strip()] = nums.strip().lower()
+            continue
         try:
             vals = [float(x) for x in nums.split('/')]
             if not model.strip() or not 2 <= len(vals) <= 4 or min(vals) < 0:
                 raise ValueError
         except ValueError:
             raise ValueError(f'MODEL_PRICES entry {part!r}: use model=input/output'
-                             '[/cache_read[/cache_write]] in USD per million tokens') from None
+                             '[/cache_read[/cache_write]] in USD per million tokens, '
+                             'model=ceiling or model=free') from None
         out[model.strip()] = Rate(*vals)
     return out
 
@@ -92,30 +104,41 @@ class Prices:
         self.free = set(free)
         self._warned = set()
 
-    def rate(self, model):
-        """The rate for a model id, also as Amazon Bedrock spells it (anthropic.claude-...,
-        or with a global./us./eu. inference-profile prefix): an exact MODEL_PRICES entry wins."""
+    def entry(self, model):
+        """The Rate, CEILING or FREE for a model id, also as Amazon Bedrock spells it
+        (anthropic.claude-..., or with a global./us./eu. inference-profile prefix): an exact
+        MODEL_PRICES entry wins. None when there is none."""
         if model in self.rates:
             return self.rates[model]
         base = model.rpartition('anthropic.')[2] if 'anthropic.' in model else None
         return self.rates.get(base) if base else None
 
+    def rate(self, model):
+        """The Rate for a model id, or None (no entry, or marked ceiling or free)."""
+        r = self.entry(model)
+        return r if isinstance(r, Rate) else None
+
     def known(self, provider, model):
-        return provider in self.free or self.rate(model) is not None
+        return provider in self.free or self.entry(model) is not None
 
     def ceiling(self):
-        return max(self.rates.values(), key=lambda r: r.input + r.output)
+        return max((r for r in self.rates.values() if isinstance(r, Rate)),
+                   key=lambda r: r.input + r.output)
 
     def cost(self, u):
-        """(usd, priced) for one attempt. priced is 'free', 'rate', or 'ceiling' (no rate for
-        this model: charged at the highest known rate, and logged once)."""
+        """(usd, priced) for one attempt. priced is 'free' (a free provider or a model marked
+        free: tokens cost nothing), 'rate', or 'ceiling' (marked ceiling, or no entry at all:
+        charged at the highest known rate; an unexpected model is logged once)."""
         if u.provider in self.free:
             return 0.0, 'free'
-        rate, how = self.rate(u.model), 'rate'
-        if rate is None:
-            rate, how = self.ceiling(), 'ceiling'
-            if u.model not in self._warned:
-                self._warned.add(u.model)
-                log.warning('no price for model %s: counting it at the highest known rate; '
-                            'set MODEL_PRICES to price it', u.model)
-        return rate.cost(u) + u.searches * SEARCH_USD.get(u.provider, 0.0), how
+        search = u.searches * SEARCH_USD.get(u.provider, 0.0)
+        r = self.entry(u.model)
+        if r == FREE:
+            return search, 'free'
+        if isinstance(r, Rate):
+            return r.cost(u) + search, 'rate'
+        if r is None and u.model not in self._warned:
+            self._warned.add(u.model)
+            log.warning('no price for model %s: counting it at the highest known rate; '
+                        'set MODEL_PRICES to price it', u.model)
+        return self.ceiling().cost(u) + search, 'ceiling'

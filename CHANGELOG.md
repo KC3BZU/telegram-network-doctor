@@ -4,6 +4,14 @@ All notable changes to Network Doctor (telegram-network-doctor). Versions follow
 [semantic versioning](https://semver.org); each release is a `vX.Y.Z` tag with images on GHCR
 and Docker Hub.
 
+## 0.5.0 (2026-12-08)
+
+- `MODEL_PRICES` can mark a model instead of pricing it: `model=ceiling` counts it at the
+  highest known rate (startup is allowed), and `model=free` counts its tokens as free, for a
+  server of your own the bot can't tell is on your network.
+- OpenAI web searches are now counted at $0.01 each, like Anthropic's. Before, they were free in
+  the budget.
+
 ## 0.4.0 (2026-12-06)
 
 - New `PROVIDER_DETAIL` setting, default `minimal`: tool results sent to the model replace IP
