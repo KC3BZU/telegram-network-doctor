@@ -363,7 +363,7 @@ class Ledger:
     def reserve(self, input_tokens):
         """Hold the worst case for one request: all input written to cache, max_tokens out.
         Returns the amount held, or None if the budget is used up."""
-        if LLM_PROVIDER in self.prices.free:
+        if LLM_PROVIDER in self.prices.free or self.prices.entry(MODEL) == pricing.FREE:
             est = 0.0
         else:
             rate = self.prices.rate(MODEL) or self.prices.ceiling()
@@ -547,7 +547,8 @@ def start_provider():
     if not priced:
         sys.exit(f'network-doctor: no price for {MODEL}, so DAILY_BUDGET_USD can\'t be enforced. '
                  'Set MODEL_PRICES, e.g. MODEL_PRICES="model=1.25/10" (USD per million '
-                 'input/output tokens).')
+                 'input/output tokens), or "model=ceiling" to count it at the highest known '
+                 'rate.')
     if hasattr(p, 'check_tools'):
         try:
             why = p.check_tools(MODEL)

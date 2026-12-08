@@ -326,7 +326,7 @@ mounted at `/run/secrets/<name in lower case>`.
 | `EFFORT` | `medium` | `low`, `medium` or `high`. Empty = don't send one (OpenAI models without reasoning). Ignored by OpenAI-compatible servers. |
 | `FALLBACKS` | `default` | Server-side model fallback when the model is overloaded (Claude API only; it stays within Anthropic). Empty = off. |
 | `DAILY_BUDGET_USD` | `1.00` | Estimated daily spend cap, checked before every model request. |
-| `MODEL_PRICES` | | Prices for models not in the built-in table, e.g. `my-model=1.25/10` (USD per million input/output tokens; optional third and fourth values for cache reads and writes). Comma-separated. A configured `MODEL` with no price stops startup. |
+| `MODEL_PRICES` | | Prices for models not in the built-in table, e.g. `my-model=1.25/10` (USD per million input/output tokens; optional third and fourth values for cache reads and writes). Comma-separated. `my-model=ceiling` counts a model at the highest known rate; `my-model=free` counts its tokens as free (a server of your own that the bot can't tell is on your network). A configured `MODEL` with no price stops startup. |
 | `MAX_TOOL_ROUNDS` | `12` | Tool rounds per question before it must answer. |
 | `MAX_CONCURRENT_TURNS` | `4` | Questions answered at once; more wait up to 10 s, then get "busy". |
 | `IDLE_RESET_MINUTES` | `30` | A chat forgets the conversation after this long. |
