@@ -351,7 +351,7 @@ port (e.g. `https://192.168.1.5` if Pi-hole redirects HTTP to HTTPS): a redirect
 an error naming both addresses.
 
 Spend figures are estimates from token counts, priced per model from a built-in table of
-Anthropic rates (`app/pricing.py`) or `MODEL_PRICES`. When server-side fallback hands a
+Anthropic rates (the `pricing` module of [galago-kit](https://github.com/KC3BZU/galago-kit)) or `MODEL_PRICES`. When server-side fallback hands a
 question to another model, `/data/usage.jsonl` gets a line per attempt, each charged at the
 rate of the model that ran it, and `/usage` splits the day by model. A fallback model with no
 known price is charged at the highest known rate and logged. The Anthropic Console has the

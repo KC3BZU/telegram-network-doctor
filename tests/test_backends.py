@@ -12,8 +12,8 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'app'))
 
-import pricing  # noqa: E402
-import providers  # noqa: E402
+from galago_kit import pricing  # noqa: E402
+from galago_kit import providers  # noqa: E402
 from test_providers import FakeClient, bot, resp, text  # noqa: E402,F401  (bot is a fixture)
 
 
