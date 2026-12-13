@@ -13,7 +13,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..', 'app'))
 
-import providers  # noqa: E402
+from galago_kit import providers  # noqa: E402
 from test_providers import FakeClient, api_error, resp, text, tool_use  # noqa: E402
 
 

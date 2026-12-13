@@ -22,8 +22,8 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-import pricing
-import providers
+from galago_kit import pricing
+from galago_kit import providers
 import services
 import tools
 import watch
