@@ -1,6 +1,6 @@
 anthropic==2.17.0
 # AWS request signing for LLM_PROVIDER=bedrock (the anthropic[bedrock] extra)
-boto3==1.44.19
+boto3==1.45.3
 dnspython==2.9.2
 galago-kit==0.1.0
 openai==3.65.0
