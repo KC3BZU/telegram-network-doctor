@@ -56,6 +56,20 @@ and other services' health.</td>
 <sub>Mock-ups built from the bot's real message formats, with made-up devices, domains and
 numbers (<a href="https://github.com/KC3BZU/telegram-network-doctor/blob/main/docs/make_screenshots.py">docs/make_screenshots.py</a>).</sub>
 
+## At a glance
+
+| | |
+|---|---|
+| **What it is** | Self-hosted Telegram bot for Pi-hole troubleshooting: a household member asks why a site or app won't load, and it checks Pi-hole, DNS and the site with Claude, then answers in plain words |
+| **Image** | `ghcr.io/kc3bzu/telegram-network-doctor` (also `kc3bzu/telegram-network-doctor` on Docker Hub), amd64 and arm64 |
+| **Needs** | Pi-hole v6, a Telegram bot token, and an Anthropic API key, or Amazon Bedrock, OpenAI, Ollama or another OpenAI-compatible server |
+| **What it can change** | Pi-hole allowlist entries only, and only after the person who asked taps Allow. Every change has an Undo button. `ALLOWLIST_CHANGES=0` turns changes off |
+| **What it can't do** | Restart or reconfigure anything, reach the Docker socket, or fetch private addresses. It opens no ports |
+| **Privacy** | `PROVIDER_DETAIL=minimal` (the default) replaces addresses with aliases before results reach the model ([Privacy](#privacy)) |
+| **Cost** | Estimated and capped per day: $1.00 by default |
+| **Supply chain** | Every runtime package pinned with hashes, base image and GitHub Actions pinned by digest, images built in CI with SBOM and provenance attestations, runs as a non-root user. Model calls go through [galago-kit](https://github.com/KC3BZU/galago-kit) |
+| **Start here** | [Usage](#usage) for a compose file, [Configuration](#configuration) for every setting, [SECURITY.md](SECURITY.md) to report a problem |
+
 ## What it can and can't do
 
 The bot's tools, all read-only except the last:
