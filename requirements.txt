@@ -4,4 +4,4 @@ boto3==1.44.19
 dnspython==2.9.2
 galago-kit==0.1.0
 openai==3.65.0
-PyYAML==6.0.4
+PyYAML==6.0.5
